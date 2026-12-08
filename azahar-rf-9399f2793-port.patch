@@ -1,0 +1,2987 @@
+diff --git a/CMakeModules/GenerateSettingKeys.cmake b/CMakeModules/GenerateSettingKeys.cmake
+index aeb4ddc67de64599d82f3499f1093a6ac461d84f..e4aa57470997bd74120d2ce554852db8b6a33d6e 100644
+--- a/CMakeModules/GenerateSettingKeys.cmake
++++ b/CMakeModules/GenerateSettingKeys.cmake
+@@ -44,6 +44,7 @@ foreach(KEY IN ITEMS
+     "async_shader_compilation"
+     "stand_in_shaders"
+     "async_presentation"
++    "lemon_fg_mode"
+     "use_hw_shader"
+     "use_disk_shader_cache"
+     "shaders_accurate_mul"
+diff --git a/src/android/app/src/main/java/org/citra/citra_emu/display/SecondaryDisplay.kt b/src/android/app/src/main/java/org/citra/citra_emu/display/SecondaryDisplay.kt
+index bbcccb36a58657e717680c905caf496a32a04985..466f618e898f8a841cc9b10eb0b2f8f40cc16dd9 100644
+--- a/src/android/app/src/main/java/org/citra/citra_emu/display/SecondaryDisplay.kt
++++ b/src/android/app/src/main/java/org/citra/citra_emu/display/SecondaryDisplay.kt
+@@ -11,14 +11,19 @@ import android.hardware.display.VirtualDisplay
+ import android.os.Build
+ import android.os.Bundle
+ import android.view.Display
++import android.view.Gravity
+ import android.view.MotionEvent
+ import android.view.SurfaceHolder
+ import android.view.SurfaceView
+ import android.view.WindowManager
++import android.widget.FrameLayout
++import android.widget.ImageView
++import androidx.preference.PreferenceManager
+ import org.citra.citra_emu.NativeLibrary
+ import org.citra.citra_emu.features.settings.model.BooleanSetting
+ import org.citra.citra_emu.features.settings.model.CitraSettings
+ import org.citra.citra_emu.features.settings.model.IntSetting
++import org.citra.citra_emu.features.settings.ui.SettingsActivity
+ import org.citra.citra_emu.utils.Log
+ 
+ class SecondaryDisplay(val context: Context) : DisplayManager.DisplayListener {
+@@ -178,6 +183,7 @@ class SecondaryDisplayPresentation(
+     val parent: SecondaryDisplay
+ ) : Presentation(context, display) {
+     private lateinit var surfaceView: SurfaceView
++    private lateinit var rootView: FrameLayout
+     private var touchscreenPointerId = -1
+ 
+     override fun onCreate(savedInstanceState: Bundle?) {
+@@ -187,7 +193,33 @@ class SecondaryDisplayPresentation(
+             WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+         window?.setFlags(flags, flags)
+ 
+-        // Initialize SurfaceView
++        rootView = FrameLayout(context)
++        val prefs = PreferenceManager.getDefaultSharedPreferences(context.applicationContext)
++        val backgroundUri = prefs.getString(
++            SettingsActivity.PREF_BOTTOM_DISPLAY_BACKGROUND_URI, null
++        )
++        val backgroundView = ImageView(context).apply {
++            scaleType = ImageView.ScaleType.CENTER_CROP
++            isClickable = false
++            isFocusable = false
++            if (backgroundUri != null) {
++                try {
++                    setImageURI(android.net.Uri.parse(backgroundUri))
++                } catch (_: Exception) {
++                    setImageDrawable(null)
++                }
++            }
++        }
++        rootView.addView(
++            backgroundView,
++            FrameLayout.LayoutParams(
++                FrameLayout.LayoutParams.MATCH_PARENT,
++                FrameLayout.LayoutParams.MATCH_PARENT
++            )
++        )
++
++        // The game surface stays fully opaque and above the image. We resize only
++        // the surface (not the framebuffer pixels) to expose the background.
+         surfaceView = SurfaceView(context)
+         surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
+             override fun surfaceCreated(holder: SurfaceHolder) {
+@@ -251,7 +283,49 @@ class SecondaryDisplayPresentation(
+             true
+         }
+ 
+-        setContentView(surfaceView) // Set SurfaceView as content
++        rootView.addView(
++            surfaceView,
++            FrameLayout.LayoutParams(
++                FrameLayout.LayoutParams.MATCH_PARENT,
++                FrameLayout.LayoutParams.MATCH_PARENT
++            )
++        )
++
++        val secondaryLayout = SecondaryDisplayLayout.from(
++            CitraSettings.activeSettings.get(IntSetting.SECONDARY_DISPLAY_LAYOUT)
++        )
++        val showsBottomOnly = secondaryLayout == SecondaryDisplayLayout.BOTTOM_SCREEN ||
++            (secondaryLayout == SecondaryDisplayLayout.REVERSE_PRIMARY &&
++                !CitraSettings.activeSettings.get(BooleanSetting.SWAP_SCREEN))
++        val snapToTop = prefs.getBoolean(SettingsActivity.PREF_BOTTOM_DISPLAY_TOP_ALIGN, false)
++        val useBottomBackground = backgroundUri != null
++        val frameBottomOnly = parent.currentDisplayId >= 0 && showsBottomOnly &&
++            (snapToTop || useBottomBackground)
++        if (frameBottomOnly) {
++            // The Presentation's actual measured size is more reliable than
++            // the Activity context's metrics on the Thor's second display.
++            rootView.addOnLayoutChangeListener { _, left, top, right, bottom, _, _, _, _ ->
++                val width = right - left
++                val height = bottom - top
++                if (width <= 0 || height <= 0) return@addOnLayoutChangeListener
++                // Preserve the native 4:3 touchscreen aspect ratio.
++                val targetWidth = minOf(width, height * 4 / 3)
++                val targetHeight = minOf(height, targetWidth * 3 / 4)
++                val gravity = if (snapToTop) {
++                    Gravity.TOP or Gravity.CENTER_HORIZONTAL
++                } else {
++                    Gravity.CENTER
++                }
++                val old = surfaceView.layoutParams as FrameLayout.LayoutParams
++                if (old.width != targetWidth || old.height != targetHeight ||
++                    old.gravity != gravity) {
++                    surfaceView.layoutParams = FrameLayout.LayoutParams(
++                        targetWidth, targetHeight, gravity
++                    )
++                }
++            }
++        }
++        setContentView(rootView)
+     }
+ 
+     // Publicly accessible method to get the SurfaceHolder
+diff --git a/src/android/app/src/main/java/org/citra/citra_emu/features/settings/SettingKeys.kt b/src/android/app/src/main/java/org/citra/citra_emu/features/settings/SettingKeys.kt
+index 45e6d57c2d2c0a586dc824c062fcbcb1ca276ddf..7e2f2e869de007639b0ee73ffc4e7d18a0041004 100644
+--- a/src/android/app/src/main/java/org/citra/citra_emu/features/settings/SettingKeys.kt
++++ b/src/android/app/src/main/java/org/citra/citra_emu/features/settings/SettingKeys.kt
+@@ -41,6 +41,7 @@ object SettingKeys {
+     external fun async_shader_compilation(): String
+     external fun stand_in_shaders(): String
+     external fun async_presentation(): String
++    external fun lemon_fg_mode(): String
+     external fun use_hw_shader(): String
+     external fun use_disk_shader_cache(): String
+     external fun shaders_accurate_mul(): String
+diff --git a/src/android/app/src/main/java/org/citra/citra_emu/features/settings/model/IntSetting.kt b/src/android/app/src/main/java/org/citra/citra_emu/features/settings/model/IntSetting.kt
+index 3c70056e9d45b99a79ad55dc1ac0092f7bdc3356..2264c23bc46919f1f1bfdac93e26f2c845816644 100644
+--- a/src/android/app/src/main/java/org/citra/citra_emu/features/settings/model/IntSetting.kt
++++ b/src/android/app/src/main/java/org/citra/citra_emu/features/settings/model/IntSetting.kt
+@@ -34,6 +34,7 @@ enum class IntSetting(
+         0,
+         4
+     ),
++    LEMON_FG_MODE(SettingKeys.lemon_fg_mode(), CitraSettings.SECTION_RENDERER, 0),
+     STEREOSCOPIC_3D_MODE(SettingKeys.render_3d(), CitraSettings.SECTION_RENDERER, 2),
+     STEREOSCOPIC_3D_DEPTH(SettingKeys.factor_3d(), CitraSettings.SECTION_RENDERER, 0),
+     STEPS_PER_HOUR(SettingKeys.steps_per_hour(), CitraSettings.SECTION_SYSTEM, 0),
+@@ -155,6 +156,7 @@ enum class IntSetting(
+             EMULATED_REGION,
+             INIT_CLOCK,
+             GRAPHICS_API,
++            LEMON_FG_MODE,
+             AUDIO_INPUT_TYPE,
+             STAND_IN_SHADERS
+         )
+diff --git a/src/android/app/src/main/java/org/citra/citra_emu/features/settings/ui/SettingsActivity.kt b/src/android/app/src/main/java/org/citra/citra_emu/features/settings/ui/SettingsActivity.kt
+index f8f3063f1aa138f710d82d146ead99ad50a6e195..c1c732a89f00b0280a990a5ad5659276bb84ffab 100644
+--- a/src/android/app/src/main/java/org/citra/citra_emu/features/settings/ui/SettingsActivity.kt
++++ b/src/android/app/src/main/java/org/citra/citra_emu/features/settings/ui/SettingsActivity.kt
+@@ -12,12 +12,14 @@ import android.view.ViewGroup.MarginLayoutParams
+ import android.widget.Toast
+ import androidx.activity.OnBackPressedCallback
+ import androidx.activity.result.ActivityResultLauncher
++import androidx.activity.result.contract.ActivityResultContracts
+ import androidx.activity.viewModels
+ import androidx.appcompat.app.AppCompatActivity
+ import androidx.core.view.ViewCompat
+ import androidx.core.view.WindowCompat
+ import androidx.core.view.WindowInsetsCompat
+ import androidx.core.view.updatePadding
++import androidx.preference.PreferenceManager
+ import com.google.android.material.color.MaterialColors
+ import com.google.android.material.dialog.MaterialAlertDialogBuilder
+ import org.citra.citra_emu.NativeLibrary
+@@ -39,6 +41,36 @@ class SettingsActivity :
+     val settingsViewModel: SettingsViewModel by viewModels()
+     private val presenter by lazy { SettingsActivityPresenter(this, settingsViewModel) }
+ 
++    private val bottomDisplayBackgroundPicker =
++        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
++            if (uri != null) {
++                try {
++                    contentResolver.takePersistableUriPermission(
++                        uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
++                    )
++                } catch (_: SecurityException) {
++                    // Some providers only grant temporary permission.
++                }
++                PreferenceManager.getDefaultSharedPreferences(applicationContext)
++                    .edit()
++                    .putString(PREF_BOTTOM_DISPLAY_BACKGROUND_URI, uri.toString())
++                    .apply()
++                showToastMessage(getString(R.string.bottom_display_background_selected), false)
++            }
++        }
++
++    fun pickBottomDisplayBackground() {
++        bottomDisplayBackgroundPicker.launch(arrayOf("image/*"))
++    }
++
++    fun clearBottomDisplayBackground() {
++        PreferenceManager.getDefaultSharedPreferences(applicationContext)
++            .edit()
++            .remove(PREF_BOTTOM_DISPLAY_BACKGROUND_URI)
++            .apply()
++        showToastMessage(getString(R.string.bottom_display_background_cleared), false)
++    }
++
+     // the activity will work with the fresh Settings() object created and stored in the viewmodel
+     override val editingSettings: CitraSettings get() = settingsViewModel.editingSettings
+ 
+@@ -301,6 +333,8 @@ class SettingsActivity :
+         private const val ARG_GAME_ID = "game_id"
+         private const val ARG_GAME_TITLE = "game_title"
+         private const val FRAGMENT_TAG = "settings"
++        const val PREF_BOTTOM_DISPLAY_TOP_ALIGN = "bottom_display_top_align"
++        const val PREF_BOTTOM_DISPLAY_BACKGROUND_URI = "bottom_display_background_uri"
+ 
+         @JvmStatic
+         fun launch(
+diff --git a/src/android/app/src/main/java/org/citra/citra_emu/features/settings/ui/SettingsFragmentPresenter.kt b/src/android/app/src/main/java/org/citra/citra_emu/features/settings/ui/SettingsFragmentPresenter.kt
+index 34aef6f2790347902f4dea0e6e43d23c7574f85c..8855b8df2473516016ae335a1091db3d758fafd7 100644
+--- a/src/android/app/src/main/java/org/citra/citra_emu/features/settings/ui/SettingsFragmentPresenter.kt
++++ b/src/android/app/src/main/java/org/citra/citra_emu/features/settings/ui/SettingsFragmentPresenter.kt
+@@ -938,7 +938,10 @@ class SettingsFragmentPresenter(
+             editingSettings.get(IntSetting.GRAPHICS_API) == GraphicsAPI.VULKAN.int &&
+             !stereoscopyOn()
+ 
+-    private fun isNoShader(name: String) = name.isEmpty() || name.endsWith("(builtin)")
++    private val lcdGridShader = "LCD Grid (builtin)"
++
++    private fun isNoShader(name: String) =
++        name.isEmpty() || (name.endsWith("(builtin)") && name != lcdGridShader)
+ 
+     /** What the post-processing shader entry shows: the preset or shader set, or none */
+     private fun postProcessingShaderValue(): String {
+@@ -972,7 +975,7 @@ class SettingsFragmentPresenter(
+         val usable = shaderPresetsUsable()
+         activity.lifecycleScope.launch {
+             val shaders = withContext(Dispatchers.IO) {
+-                NativeLibrary.getPostProcessingShaders().toList()
++                listOf(lcdGridShader) + NativeLibrary.getPostProcessingShaders().toList()
+             }
+             val presets = if (usable && ShaderPack.isDownloaded) {
+                 withContext(Dispatchers.IO) { ShaderPack.presets() }
+@@ -1148,6 +1151,19 @@ class SettingsFragmentPresenter(
+                     disabledMessage = R.string.setting_disabled_description_angle
+                 )
+             )
++            add(
++                SingleChoiceSetting(
++                    editingSettings,
++                    IntSetting.LEMON_FG_MODE,
++                    R.string.lemon_fg_mode,
++                    R.string.lemon_fg_mode_description,
++                    R.array.lemonFGModeNames,
++                    R.array.lemonFGModeValues,
++                    IntSetting.LEMON_FG_MODE.key,
++                    IntSetting.LEMON_FG_MODE.defaultValue,
++                    isEnabled = editingSettings.get(IntSetting.GRAPHICS_API) == GraphicsAPI.VULKAN.int
++                )
++            )
+             add(
+                 SwitchSetting(
+                     editingSettings,
+@@ -1659,6 +1675,43 @@ class SettingsFragmentPresenter(
+                     BooleanSetting.ENABLE_SECONDARY_DISPLAY.defaultValue
+                 )
+             )
++            add(
++                SwitchSetting(
++                    editingSettings,
++                    null,
++                    R.string.bottom_display_top_align,
++                    R.string.bottom_display_top_align_description,
++                    null,
++                    false,
++                    isEnabled = editingSettings.get(BooleanSetting.ENABLE_SECONDARY_DISPLAY),
++                    getValue = {
++                        preferences.getBoolean(SettingsActivity.PREF_BOTTOM_DISPLAY_TOP_ALIGN, false)
++                    },
++                    setValue = { enabled ->
++                        preferences.edit()
++                            .putBoolean(SettingsActivity.PREF_BOTTOM_DISPLAY_TOP_ALIGN, enabled)
++                            .apply()
++                    }
++                )
++            )
++            add(
++                RunnableSetting(
++                    R.string.bottom_display_background,
++                    R.string.bottom_display_background_description,
++                    false,
++                    runnable = { settingsActivity.pickBottomDisplayBackground() },
++                    value = {
++                        if (preferences.getString(
++                                SettingsActivity.PREF_BOTTOM_DISPLAY_BACKGROUND_URI, null
++                            ) == null
++                        ) settingsActivity.getString(R.string.none) else "Selected"
++                    },
++                    onLongClick = {
++                        settingsActivity.clearBottomDisplayBackground()
++                        true
++                    }
++                )
++            )
+             add(
+                 SingleChoiceSetting(
+                     editingSettings,
+diff --git a/src/android/app/src/main/jni/config.cpp b/src/android/app/src/main/jni/config.cpp
+index 26f56619d7534d3df01e41780b9f92567ada3d66..801f264557a123f64094449b86b69737e77c5f75 100644
+--- a/src/android/app/src/main/jni/config.cpp
++++ b/src/android/app/src/main/jni/config.cpp
+@@ -203,6 +203,7 @@ void Config::ReadValues() {
+     ReadSetting("Renderer", Settings::values.shaders_accurate_mul);
+     ReadSetting("Renderer", Settings::values.graphics_api);
+     ReadSetting("Renderer", Settings::values.async_presentation);
++    ReadSetting("Renderer", Settings::values.lemon_fg_mode);
+     ReadSetting("Renderer", Settings::values.async_shader_compilation);
+     ReadSetting("Renderer", Settings::values.stand_in_shaders);
+     ReadSetting("Renderer", Settings::values.spirv_shader_gen);
+diff --git a/src/android/app/src/main/jni/default_ini.h b/src/android/app/src/main/jni/default_ini.h
+index bd02ef380f5bc83f265bcb4d2b53d74c0f40930a..caa680dfd2d164ccd209fce84b1bfba4cb17f81a 100644
+--- a/src/android/app/src/main/jni/default_ini.h
++++ b/src/android/app/src/main/jni/default_ini.h
+@@ -326,6 +326,11 @@ static const char* android_config_default_file_content = (BOOST_HANA_STRING(R"(
+ # 0: Enable async presentation, 1 (default): Disable async presentation
+ )") DECLARE_KEY(async_presentation) BOOST_HANA_STRING(R"(
+ 
++# Vulkan Lemon FG presentation interpolation (does not change game speed).
++# 0: Off (default), 1: Static 2x, 2: Static 3x, 3: Static 4x,
++# 4: Adaptive 60 Hz, 5: Adaptive 90 Hz, 6: Adaptive 120 Hz.
++)") DECLARE_KEY(lemon_fg_mode) BOOST_HANA_STRING(R"(
++
+ # Which texture filter should be used
+ # 0 (default): NoFilter
+ # 1: Anime4K
+diff --git a/src/android/app/src/main/res/values/arrays.xml b/src/android/app/src/main/res/values/arrays.xml
+index 268ccb12f22eba37e33729a415cb71bc3843dbec..4e5ee6d0d1e17d2f5784ef6c1a1a18505e634ba7 100644
+--- a/src/android/app/src/main/res/values/arrays.xml
++++ b/src/android/app/src/main/res/values/arrays.xml
+@@ -315,6 +315,20 @@
+         <item>2</item>
+     </integer-array>
+ 
++    <string-array name="lemonFGModeNames">
++        <item>@string/lemon_fg_off</item>
++        <item>@string/lemon_fg_static_2x</item>
++        <item>@string/lemon_fg_static_3x</item>
++        <item>@string/lemon_fg_static_4x</item>
++        <item>@string/lemon_fg_adaptive_60</item>
++        <item>@string/lemon_fg_adaptive_90</item>
++        <item>@string/lemon_fg_adaptive_120</item>
++    </string-array>
++    <integer-array name="lemonFGModeValues">
++        <item>0</item><item>1</item><item>2</item><item>3</item>
++        <item>4</item><item>5</item><item>6</item>
++    </integer-array>
++
+     <string-array name="textureFilterNames">
+         <item>@string/none</item>
+         <item>@string/anime4k</item>
+diff --git a/src/android/app/src/main/res/values/strings.xml b/src/android/app/src/main/res/values/strings.xml
+index 8fb3b44eb7c548dae69b7320da4d2b99cd47164d..79289f0f7d8e6ae96f1c930473374452be4dc305 100644
+--- a/src/android/app/src/main/res/values/strings.xml
++++ b/src/android/app/src/main/res/values/strings.xml
+@@ -282,6 +282,15 @@
+     <!-- Graphics settings strings -->
+     <string name="renderer">Renderer</string>
+     <string name="graphics_api">Graphics API</string>
++    <string name="lemon_fg_mode">Lemon Frame Generation (Vulkan)</string>
++    <string name="lemon_fg_mode_description">Interpolate presented frames without speeding up gameplay. Static uses a fixed multiplier; adaptive adjusts to the target refresh rate. Requires Vulkan and a game restart.</string>
++    <string name="lemon_fg_off">Off</string>
++    <string name="lemon_fg_static_2x">Static 2×</string>
++    <string name="lemon_fg_static_3x">Static 3×</string>
++    <string name="lemon_fg_static_4x">Static 4×</string>
++    <string name="lemon_fg_adaptive_60">Adaptive 60 FPS</string>
++    <string name="lemon_fg_adaptive_90">Adaptive 90 FPS</string>
++    <string name="lemon_fg_adaptive_120">Adaptive 120 FPS</string>
+     <string name="spirv_shader_gen">Enable SPIR-V shader generation</string>
+     <string name="spirv_shader_gen_description">Emits the fragment shader used to emulate PICA using SPIR-V instead of GLSL</string>
+     <string name="disable_spirv_optimizer">Disable SPIR-V Optimizer</string>
+@@ -328,6 +337,12 @@
+     <string name="shader_pack_connecting">Connecting…</string>
+     <string name="shader_pack_unpacking">Unpacking…</string>
+     <string name="shader_pack_download_failed">The shaders could not be downloaded</string>
++    <string name="bottom_display_top_align">Snap bottom screen to top edge</string>
++    <string name="bottom_display_top_align_description">On a secondary physical display showing only the bottom 3DS screen, align its 4:3 image to the top. Applies when the secondary presentation is recreated.</string>
++    <string name="bottom_display_background">Bottom display background</string>
++    <string name="bottom_display_background_description">Choose a picture for the unused space behind the bottom screen. Long-press to clear; takes effect when the secondary presentation is recreated.</string>
++    <string name="bottom_display_background_selected">Bottom display background selected</string>
++    <string name="bottom_display_background_cleared">Bottom display background cleared</string>
+     <string name="use_integer_scaling">Integer Scaling</string>
+     <string name="use_integer_scaling_description">Scales the screens with an integer multiplier of the original 3DS screen. For layouts with two different screen sizes, the largest screen is integer-scaled.</string>
+     <string name="texture_filter_name">Texture Filter</string>
+diff --git a/src/citra_qt/configuration/configure_enhancements.cpp b/src/citra_qt/configuration/configure_enhancements.cpp
+index cd230255f53cd7f149a34c330cbf24312ae1157e..bccf95b0bff7e2751f6d36b6abb89b41bd5126d7 100644
+--- a/src/citra_qt/configuration/configure_enhancements.cpp
++++ b/src/citra_qt/configuration/configure_enhancements.cpp
+@@ -132,10 +132,15 @@ void ConfigureEnhancements::updateShaders(Settings::StereoRenderOption stereo_op
+         current_shader = Settings::values.anaglyph_shader_name.GetValue();
+     } else {
+         ui->shader_combobox->addItem(QStringLiteral("None (builtin)"));
++        ui->shader_combobox->addItem(QStringLiteral("LCD Grid (builtin)"));
+         current_shader = Settings::values.pp_shader_name.GetValue();
+     }
+ 
+     ui->shader_combobox->setCurrentIndex(0);
++    if (current_shader == "LCD Grid (builtin)" &&
++        stereo_option != Settings::StereoRenderOption::Anaglyph) {
++        ui->shader_combobox->setCurrentIndex(1);
++    }
+ 
+     for (const auto& shader : VideoCore::GetPostProcessingShaderList(
+              stereo_option == Settings::StereoRenderOption::Anaglyph)) {
+diff --git a/src/common/settings.cpp b/src/common/settings.cpp
+index 4385064417e8e45f01f07aeb2a35817d4d4210ed..9108d737cc05d7ed141d10f7fb2fff76a377754e 100644
+--- a/src/common/settings.cpp
++++ b/src/common/settings.cpp
+@@ -96,6 +96,7 @@ void LogSettings() {
+     log_setting("Renderer_AsyncShaders", values.async_shader_compilation.GetValue());
+     log_setting("Renderer_StandInShaders", static_cast<u32>(values.stand_in_shaders.GetValue()));
+     log_setting("Renderer_AsyncPresentation", values.async_presentation.GetValue());
++    log_setting("Renderer_LemonFGMode", static_cast<u32>(values.lemon_fg_mode.GetValue()));
+     log_setting("Renderer_SpirvShaderGen", values.spirv_shader_gen.GetValue());
+     log_setting("Renderer_DisableSpirvOptimizer", values.disable_spirv_optimizer.GetValue());
+     log_setting("Renderer_Debug", values.renderer_debug.GetValue());
+@@ -233,6 +234,7 @@ void RestoreGlobalState(bool is_powered_on) {
+     values.async_shader_compilation.SetGlobal(true);
+     values.stand_in_shaders.SetGlobal(true);
+     values.async_presentation.SetGlobal(true);
++    values.lemon_fg_mode.SetGlobal(true);
+     values.use_hw_shader.SetGlobal(true);
+     values.use_disk_shader_cache.SetGlobal(true);
+     values.shaders_accurate_mul.SetGlobal(true);
+diff --git a/src/common/settings.h b/src/common/settings.h
+index ce98404c8a9f7d41590cf68d869f0413b7e60623..4b6000f874aa6070ec2b09b1286cf7ab192d4218 100644
+--- a/src/common/settings.h
++++ b/src/common/settings.h
+@@ -25,6 +25,18 @@ enum class GraphicsAPI {
+     Vulkan = 2,
+ };
+ 
++// Lemon frame generation is an optional Vulkan presentation effect. It does not
++// modify the emulated game's frame pacing or speed.
++enum class LemonFrameGenerationMode : u32 {
++    Off = 0,
++    Static2x = 1,
++    Static3x = 2,
++    Static4x = 3,
++    Adaptive60 = 4,
++    Adaptive90 = 5,
++    Adaptive120 = 6,
++};
++
+ enum class InitClock : u32 {
+     SystemTime = 0,
+     FixedTime = 1,
+@@ -598,6 +610,8 @@ struct Values {
+     SwitchableSetting<StandInShaders> stand_in_shaders{StandInShaders::Auto,
+                                                        Keys::stand_in_shaders};
+     SwitchableSetting<bool> async_presentation{true, Keys::async_presentation};
++    SwitchableSetting<LemonFrameGenerationMode> lemon_fg_mode{LemonFrameGenerationMode::Off,
++                                                              Keys::lemon_fg_mode};
+     SwitchableSetting<bool> use_hw_shader{true, Keys::use_hw_shader};
+     SwitchableSetting<bool> use_disk_shader_cache{true, Keys::use_disk_shader_cache};
+     SwitchableSetting<bool> use_limit_frames_ahead_of_gpu{false,
+diff --git a/src/video_core/CMakeLists.txt b/src/video_core/CMakeLists.txt
+index 5d5695145ca1fc3346afd0759212bb4decfb90b8..acdc479af3bd0bd714e252d0cc9c10aebdf3a4fa 100644
+--- a/src/video_core/CMakeLists.txt
++++ b/src/video_core/CMakeLists.txt
+@@ -190,6 +190,10 @@ if (ENABLE_VULKAN)
+         renderer_vulkan/vk_graphics_pipeline.h
+         renderer_vulkan/vk_guest_memory.cpp
+         renderer_vulkan/vk_guest_memory.h
++        $<$<BOOL:${ANDROID}>:renderer_vulkan/vk_lemon_fg.c>
++        renderer_vulkan/vk_lemon_fg.h
++        $<$<BOOL:${ANDROID}>:renderer_vulkan/vk_lemon_fg_present.cpp>
++        renderer_vulkan/vk_lemon_fg_present.h
+         renderer_vulkan/vk_master_semaphore.cpp
+         renderer_vulkan/vk_master_semaphore.h
+         renderer_vulkan/vk_memory_util.cpp
+@@ -231,6 +235,9 @@ if (ENABLE_VULKAN)
+         shader/generator/spv_fs_shader_gen.h
+     )
+     target_link_libraries(video_core PRIVATE vulkan-headers vma sirit SPIRV glslang)
++    if(ANDROID)
++        add_dependencies(video_core lemon_fg_embedded)
++    endif()
+ endif()
+ 
+ if(ENABLE_SDL2)
+@@ -254,5 +261,8 @@ if ("arm64" IN_LIST ARCHITECTURE)
+ endif()
+ 
+ if (CITRA_USE_PRECOMPILED_HEADERS)
+-    target_precompile_headers(video_core PRIVATE precompiled_headers.h)
++    # The Vulkan Lemon FG backend includes a C source file. The shared PCH
++    # includes C++ STL headers; restrict PCH generation and usage to C++.
++    target_precompile_headers(video_core PRIVATE
++        "$<$<COMPILE_LANGUAGE:CXX>:${CMAKE_CURRENT_SOURCE_DIR}/precompiled_headers.h>")
+ endif()
+diff --git a/src/video_core/host_shaders/CMakeLists.txt b/src/video_core/host_shaders/CMakeLists.txt
+index 6b59c2f5d2288a6c40baed11a894cfd2ef2164ba..38964f46c01b127307550318cb3bd9112ede8360 100644
+--- a/src/video_core/host_shaders/CMakeLists.txt
++++ b/src/video_core/host_shaders/CMakeLists.txt
+@@ -23,6 +23,7 @@ set(SHADER_FILES
+     opengl_present.vert
+     opengl_present_anaglyph.frag
+     opengl_present_interlaced.frag
++    opengl_lcd_grid.frag
+     vulkan_depth_to_buffer.comp
+     vulkan_present.frag
+     vulkan_present.vert
+@@ -33,6 +34,12 @@ set(SHADER_FILES
+     vulkan_present_light.frag
+     vulkan_present_sgsr1.frag
+     vulkan_stand_in.frag
++    vulkan_lcd_grid.frag
++    lemon/lemon_fg_luma.comp
++    lemon/lemon_fg_search.comp
++    lemon/lemon_fg_median.comp
++    lemon/lemon_fg_project.comp
++    lemon/lemon_fg_generate.comp
+     vulkan_blit_depth_stencil.frag
+     vulkan_cursor.frag
+     vulkan_cursor.vert
+@@ -66,6 +73,40 @@ endforeach()
+ set(SHADER_SOURCES ${SHADER_FILES})
+ list(APPEND SHADER_SOURCES ${GLSL_INCLUDES})
+ 
++# Compile the Peanuts Native Lemon FG compute shaders to SPIR-V for Android Vulkan.
++# The stock Azahar host shader .h generator only embeds GLSL source text.
++if(ANDROID AND ENABLE_VULKAN)
++    find_package(Python3 REQUIRED COMPONENTS Interpreter)
++    if(CMAKE_HOST_WIN32)
++        set(LEMON_GLSLC_PLATFORM windows-x86_64)
++    elseif(CMAKE_HOST_APPLE)
++        set(LEMON_GLSLC_PLATFORM darwin-x86_64)
++    else()
++        set(LEMON_GLSLC_PLATFORM linux-x86_64)
++    endif()
++    find_program(LEMON_GLSLC glslc
++        HINTS
++            "${ANDROID_NDK}/shader-tools/${LEMON_GLSLC_PLATFORM}"
++            "${CMAKE_ANDROID_NDK}/shader-tools/${LEMON_GLSLC_PLATFORM}"
++            "$ENV{ANDROID_NDK_HOME}/shader-tools/${LEMON_GLSLC_PLATFORM}"
++        NO_CMAKE_FIND_ROOT_PATH REQUIRED)
++    set(LEMON_COMPUTE_SOURCES)
++    foreach(pass luma search median project generate)
++        list(APPEND LEMON_COMPUTE_SOURCES
++            "${CMAKE_CURRENT_SOURCE_DIR}/lemon/lemon_fg_${pass}.comp")
++    endforeach()
++    set(LEMON_EMBEDDED_HEADER "${SHADER_DIR}/lemon_fg_spv.h")
++    add_custom_command(
++        OUTPUT "${LEMON_EMBEDDED_HEADER}"
++        COMMAND "${Python3_EXECUTABLE}"
++            "${CMAKE_CURRENT_SOURCE_DIR}/lemon/embed_shaders.py"
++            "${LEMON_EMBEDDED_HEADER}" "${LEMON_GLSLC}" ${LEMON_COMPUTE_SOURCES}
++        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/lemon/embed_shaders.py"
++                ${LEMON_COMPUTE_SOURCES}
++        COMMENT "Compile and embed Lemon FG compute shaders" VERBATIM)
++    add_custom_target(lemon_fg_embedded DEPENDS "${LEMON_EMBEDDED_HEADER}")
++endif()
++
+ add_custom_target(host_shaders
+     DEPENDS
+         ${SHADER_HEADERS}
+diff --git a/src/video_core/host_shaders/lemon/README.md b/src/video_core/host_shaders/lemon/README.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..bea9a6a91b9f62b46d142a75d964e20015a0265d
+--- /dev/null
++++ b/src/video_core/host_shaders/lemon/README.md
+@@ -0,0 +1,21 @@
++# Lemon FG Vulkan compute shaders — Azahar 2127.1 port
++
++These shaders and the Lemon motion-estimation chain were adapted from our
++Peanuts Native v0.1.9 custom Lemon FG work (reconstructed LemonFgChain revision
++94d41268f4). The source license is GPL-3.0-or-later. The containing build must
++preserve this notice and follow GPL-3.0-or-later license requirements.
++
++Azahar-specific integration is implemented in:
++- `src/video_core/renderer_vulkan/vk_lemon_fg.c` (5 compute passes)
++- `src/video_core/renderer_vulkan/vk_lemon_fg_present.cpp` (device, descriptor,
++  output images, recorded generation, semaphores)
++- `src/video_core/renderer_vulkan/vk_present_window.cpp` (Vulkan presentation,
++  delay by one source frame, presentation order, per-output pacing)
++
++Android Graphics settings: Lemon Frame Generation (Vulkan)
++Off / Static 2x / 3x / 4x / Adaptive 60 / 90 / 120 FPS.
++Only Vulkan is supported. Incompatible GPUs fail back to stock presentation.
++
++This port is experimental and has NOT been compiled or tested on the AYN Thor.
++The source export lacks the project's recursive submodules. Compile/test with
++Azahar 2127.1 and preserve validation logs for any shader/device errors.
+diff --git a/src/video_core/host_shaders/lemon/embed_shaders.py b/src/video_core/host_shaders/lemon/embed_shaders.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..6bdd0fd04defaed3f18afc7c5d7835d204877d04
+--- /dev/null
++++ b/src/video_core/host_shaders/lemon/embed_shaders.py
+@@ -0,0 +1,26 @@
++#!/usr/bin/env python3
++"""Compile Lemon's checked-in GLSL to a native host header using the NDK's glslc."""
++import pathlib
++import struct
++import subprocess
++import sys
++import tempfile
++
++output, compiler, *inputs = sys.argv[1:]
++output = pathlib.Path(output)
++output.parent.mkdir(parents=True, exist_ok=True)
++lines = ["/* Generated from the Lemon Project shaders by embed_shaders.py. */"]
++with tempfile.TemporaryDirectory() as scratch:
++    binary = pathlib.Path(scratch) / "shader.spv"
++    for source in map(pathlib.Path, inputs):
++        subprocess.run([compiler, "--target-env=vulkan1.1", "-DUseUniformBlock=1", "-o", str(binary), str(source)], check=True)
++        data = binary.read_bytes()
++        words = struct.unpack(f"<{len(data) // 4}I", data)
++        name = source.stem + "_spv"
++        lines.append(f"static const uint32_t {name}[] = {{")
++        for start in range(0, len(words), 8):
++            lines.append("    " + ", ".join(f"0x{word:08x}u" for word in words[start:start + 8]) + ",")
++        lines.append("};")
++temporary = output.with_suffix(".tmp")
++temporary.write_text("\n".join(lines) + "\n", encoding="utf-8")
++temporary.replace(output)
+diff --git a/src/video_core/host_shaders/lemon/lemon_fg_generate.comp b/src/video_core/host_shaders/lemon/lemon_fg_generate.comp
+new file mode 100644
+index 0000000000000000000000000000000000000000..c7614ae6ce5fc7a70484c89e6f75e1317db2507d
+--- /dev/null
++++ b/src/video_core/host_shaders/lemon/lemon_fg_generate.comp
+@@ -0,0 +1,105 @@
++// SPDX-FileCopyrightText: Copyright 2026 Lemon Project
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++// Lemon frame generation: draws the generated frame. Each pixel samples A and C where the
++// motion field says its content was and will be, and mixes them by the frame's time t.
++//
++#version 460 core
++
++layout(local_size_x = 16, local_size_y = 8) in;
++
++layout(set = 0, binding = 0) uniform sampler linear_sampler;
++layout(set = 0, binding = 1) uniform texture2D frame_a;
++layout(set = 0, binding = 2) uniform texture2D frame_c;
++layout(set = 0, binding = 3) uniform texture2D offsets;
++layout(set = 0, binding = 4, rgba8) uniform writeonly image2D destination;
++
++layout(push_constant) uniform PushConstants {
++    ivec2 output_size;
++    ivec2 level_size;
++    ivec2 grid;
++    float t;
++    uint refine_motion;
++};
++
++const float BLOCK = 8.0;
++
++float difference(vec3 a, vec3 c) { vec3 d = abs(a-c); return max(d.x, max(d.y, d.z)); }
++vec3 sampleA(vec2 p) { return textureLod(sampler2D(frame_a, linear_sampler), p / vec2(output_size), 0.0).rgb; }
++vec3 sampleC(vec2 p) { return textureLod(sampler2D(frame_c, linear_sampler), p / vec2(output_size), 0.0).rgb; }
++
++void main() {
++    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
++    if (any(greaterThanEqual(at, output_size))) return;
++    vec2 p = vec2(at) + 0.5;
++    vec2 scale = vec2(level_size) / vec2(output_size);
++    vec2 cell = p * scale / BLOCK;
++    vec4 motion = textureLod(sampler2D(offsets, linear_sampler), cell / vec2(grid), 0.0) / scale.xyxy;
++    vec4 selected = motion;
++    vec3 a = sampleA(p + motion.xy), c = sampleC(p + motion.zw);
++    if (refine_motion != 0u && difference(a, c) > 0.04) {
++        // Bilinear flow mixes the trajectories of foreground and background.
++        // At a disagreement compare the four actual neighbouring trajectories.
++        ivec2 first = ivec2(floor(cell - 0.5));
++        float best = difference(a, c);
++        for (int i = 0; i < 4; ++i) {
++            ivec2 block = clamp(first + ivec2(i & 1, i >> 1), ivec2(0), grid - 1);
++            vec4 q = texelFetch(sampler2D(offsets, linear_sampler), block, 0) / scale.xyxy;
++            vec4 d = abs(q - motion);
++            float separation = max(max(d.x, d.y), max(d.z, d.w));
++            if (separation < 0.5) continue;
++            vec2 pa = p + q.xy, pc = p + q.zw;
++            if (any(lessThan(min(pa, pc), vec2(0.5))) ||
++                any(greaterThan(max(pa, pc), vec2(output_size) - 0.5))) continue;
++            vec3 qa = sampleA(pa), qc = sampleC(pc);
++            float error = difference(qa, qc) + 0.002 * separation;
++            if (error + 0.01 < best) { best = error; a = qa; c = qc; selected = q; }
++        }
++        // Zero motion is valid only when a detailed pattern matches at the
++        // same position, not merely two flat pixels of sky/background.
++        vec3 la = sampleA(p), lc = sampleC(p);
++        if (difference(la, lc) < 0.01) {
++            vec3 ax = sampleA(p + vec2(1, 0)), cx = sampleC(p + vec2(1, 0));
++            vec3 ay = sampleA(p + vec2(0, 1)), cy = sampleC(p + vec2(0, 1));
++            if (max(difference(ax, cx), difference(ay, cy)) < 0.01 &&
++                max(difference(la, ax), difference(la, ay)) > 0.08) {
++                a = la; c = lc; selected = vec4(0);
++            }
++        }
++    }
++    vec2 pa = p + selected.xy, pc = p + selected.zw;
++    bool validA = all(greaterThanEqual(pa, vec2(0.5))) && all(lessThanEqual(pa, vec2(output_size)-0.5));
++    bool validC = all(greaterThanEqual(pc, vec2(0.5))) && all(lessThanEqual(pc, vec2(output_size)-0.5));
++    // Reject low-confidence blends after the existing trajectory refinement.
++    // Avoid mixing two unrelated surfaces at occlusions or abrupt local changes.
++    // Keep the original fast path for matching pixels; no extra passes or buffers.
++    vec3 color;
++    if (!validA || !validC) {
++        // Use the valid endpoint rather than stretching clamped edge samples.
++        color = validA ? a : validC ? c : (t <= 0.5 ? sampleA(p) : sampleC(p));
++    } else {
++        float residual = difference(a, c);
++        if (residual <= 0.045) {
++            color = mix(a, c, t);
++        } else {
++            // Test spatial agreement only on uncertain pixels. A single matching
++            // color can be accidental on flat regions or repeated HUD patterns.
++            vec2 dx = vec2(1.0, 0.0), dy = vec2(0.0, 1.0);
++            float ex = difference(sampleA(pa + dx), sampleC(pc + dx));
++            float ey = difference(sampleA(pa + dy), sampleC(pc + dy));
++            float confidence_error = max(residual, 0.5 * (ex + ey));
++            if (confidence_error >= 0.18) {
++                // Severe mismatch: keep the nearest real frame pixel. This
++                // avoids cross-fading a cut or pulling an unrelated object.
++                color = t <= 0.5 ? sampleA(p) : sampleC(p);
++            } else {
++                // Moderate mismatch: bias toward one warped endpoint rather
++                // than blend both equally, reducing double edges and ghosting.
++                float blend = 1.0 - smoothstep(0.055, 0.18, confidence_error);
++                float weight = mix(t <= 0.5 ? 0.0 : 1.0, t, blend);
++                color = mix(a, c, weight);
++            }
++        }
++    }
++    imageStore(destination, at, vec4(color, 1.0));
++}
+diff --git a/src/video_core/host_shaders/lemon/lemon_fg_luma.comp b/src/video_core/host_shaders/lemon/lemon_fg_luma.comp
+new file mode 100644
+index 0000000000000000000000000000000000000000..f5ed765d485b8e75407b691140fb2cc2d51b795a
+--- /dev/null
++++ b/src/video_core/host_shaders/lemon/lemon_fg_luma.comp
+@@ -0,0 +1,45 @@
++// SPDX-FileCopyrightText: Copyright 2026 Lemon Project
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++// Lemon frame generation: luma of a presented frame, box-filtered down to the motion search
++// resolution (mode 0), or one more level of the luma pyramid, halving it (mode 1).
++
++#version 460 core
++
++layout(local_size_x = 8, local_size_y = 8) in;
++
++layout(set = 0, binding = 0) uniform sampler linear_sampler;
++layout(set = 0, binding = 1) uniform texture2D source;
++layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D destination;
++
++layout(push_constant) uniform PushConstants {
++    ivec2 source_size;
++    ivec2 destination_size;
++    int mode;
++};
++
++vec3 Tap(vec2 position) {
++    return textureLod(sampler2D(source, linear_sampler), position / vec2(source_size), 0.0).rgb;
++}
++
++void main() {
++    const ivec2 texel = ivec2(gl_GlobalInvocationID.xy);
++    if (any(greaterThanEqual(texel, destination_size))) {
++        return;
++    }
++    const vec2 scale = vec2(source_size) / vec2(destination_size);
++    const vec2 centre = (vec2(texel) + 0.5) * scale;
++    float luma;
++    if (mode == 0) {
++        // Four bilinear taps, each the average of a 2x2 quad: a 4x4 box at a 4x reduction.
++        const vec2 offset = scale * 0.25;
++        const vec3 sum = Tap(centre + vec2(-offset.x, -offset.y)) +
++                         Tap(centre + vec2(offset.x, -offset.y)) +
++                         Tap(centre + vec2(-offset.x, offset.y)) +
++                         Tap(centre + vec2(offset.x, offset.y));
++        luma = dot(sum * 0.25, vec3(0.299, 0.587, 0.114));
++    } else {
++        luma = Tap(centre).r;
++    }
++    imageStore(destination, texel, vec4(luma, 0.0, 0.0, 0.0));
++}
+diff --git a/src/video_core/host_shaders/lemon/lemon_fg_median.comp b/src/video_core/host_shaders/lemon/lemon_fg_median.comp
+new file mode 100644
+index 0000000000000000000000000000000000000000..289e2ba802342b63556f6c2343dcb49ce7434d21
+--- /dev/null
++++ b/src/video_core/host_shaders/lemon/lemon_fg_median.comp
+@@ -0,0 +1,110 @@
++// SPDX-FileCopyrightText: Copyright 2026 Lemon Project
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++// Lemon frame generation: source-validated 3x3 motion filtering. Narrow
++// foreground motion is retained when its image match beats the median.
++
++#version 460 core
++
++layout(local_size_x = 8, local_size_y = 8) in;
++
++layout(set = 0, binding = 0) uniform sampler linear_sampler;
++layout(set = 0, binding = 1) uniform texture2D field_in;
++layout(set = 0, binding = 2) uniform texture2D luma_a;
++layout(set = 0, binding = 3) uniform texture2D luma_c;
++layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D field_out;
++
++layout(push_constant) uniform PushConstants {
++    ivec2 grid;
++    ivec2 level_size;
++    uint refine_motion;
++};
++
++// Compare the complete block at the same resolution as the motion search.
++// Only unsupported centre vectors need this check, once per source pair.
++vec2 matchErrors(ivec2 block, vec2 own, vec2 median) {
++    vec2 origin = vec2(block * 8) + 0.5;
++    vec2 invSize = 1.0 / vec2(level_size);
++    vec2 error = vec2(0.0);
++    for (int y = 0; y < 8; ++y) {
++        for (int x = 0; x < 8; ++x) {
++            vec2 p = origin + vec2(x, y);
++            float a = textureLod(sampler2D(luma_a, linear_sampler), p * invSize, 0.0).r;
++            float c0 = textureLod(sampler2D(luma_c, linear_sampler), (p + own) * invSize, 0.0).r;
++            float c1 = textureLod(sampler2D(luma_c, linear_sampler), (p + median) * invSize, 0.0).r;
++            error += abs(vec2(a) - vec2(c0, c1));
++        }
++    }
++    return error / 64.0;
++}
++
++float Median9(float v[9]) {
++    // Partial selection sort up to the middle element.
++    for (int i = 0; i <= 4; ++i) {
++        int smallest = i;
++        for (int j = i + 1; j < 9; ++j) {
++            if (v[j] < v[smallest]) {
++                smallest = j;
++            }
++        }
++        const float t = v[i];
++        v[i] = v[smallest];
++        v[smallest] = t;
++    }
++    return v[4];
++}
++
++void main() {
++    const ivec2 block = ivec2(gl_GlobalInvocationID.xy);
++    if (any(greaterThanEqual(block, grid))) {
++        return;
++    }
++    vec4 neighbours[9];
++    int n = 0;
++    for (int dy = -1; dy <= 1; ++dy) {
++        for (int dx = -1; dx <= 1; ++dx) {
++            const ivec2 at = clamp(block + ivec2(dx, dy), ivec2(0), grid - 1);
++            neighbours[n++] = texelFetch(sampler2D(field_in, linear_sampler), at, 0);
++        }
++    }
++    // A thin moving region can occupy only three of the nine cells. Keep
++    // its centre if two neighbours support the complete trajectory.
++    int support = 0;
++    for (int i = 0; refine_motion != 0u && i < 9; ++i) {
++        ivec2 delta = ivec2(i % 3 - 1, i / 3 - 1);
++        ivec2 pos = block + delta;
++        if (i == 4 || any(lessThan(pos, ivec2(0))) || any(greaterThanEqual(pos, grid))) continue;
++        vec4 distance = abs(neighbours[i] - neighbours[4]);
++        if (max(max(distance.x, distance.y), max(distance.z, distance.w)) <= 0.5) ++support;
++    }
++    if (support >= 2) {
++        imageStore(field_out, block, neighbours[4]);
++        return;
++    }
++    vec4 result;
++    for (int c = 0; c < 4; ++c) {
++        float values[9];
++        for (int i = 0; i < 9; ++i) {
++            values[i] = neighbours[i][c];
++        }
++        result[c] = Median9(values);
++    }
++    if (refine_motion != 0u) {
++        // The component median may invent a trajectory absent from every
++        // input. Select an actual neighbour nearest that median instead.
++        vec4 candidate = neighbours[4];
++        float nearest = dot(abs(candidate - result), vec4(1));
++        for (int i = 0; i < 9; ++i) {
++            float d = dot(abs(neighbours[i] - result), vec4(1));
++            if (d < nearest) { nearest = d; candidate = neighbours[i]; }
++        }
++        result = candidate;
++        if (max(abs(result.x - neighbours[4].x), abs(result.y - neighbours[4].y)) > 0.5) {
++            vec2 error = matchErrors(block, neighbours[4].xy, result.xy);
++            // Neighbour count alone cannot reject real motion on a narrow
++            // object. Keep the isolated vector when the inputs support it.
++            if (error.x + max(0.0001, error.y * 0.05) < error.y) result = neighbours[4];
++        }
++    }
++    imageStore(field_out, block, result);
++}
+diff --git a/src/video_core/host_shaders/lemon/lemon_fg_project.comp b/src/video_core/host_shaders/lemon/lemon_fg_project.comp
+new file mode 100644
+index 0000000000000000000000000000000000000000..a625b4c9f7886874c43b4ec682fa3c36dfaf4181
+--- /dev/null
++++ b/src/video_core/host_shaders/lemon/lemon_fg_project.comp
+@@ -0,0 +1,39 @@
++// SPDX-FileCopyrightText: Copyright 2026 Lemon Project
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++// Lemon frame generation: motion of the frame to generate, at time t between A (0) and C (1).
++// One invocation per 8x8 block of the motion search resolution.
++//
++// The flow u (A(x) ~ C(x + u)) gives the displacement d from A of what the generated frame
++// shows at x: d = t * u(x - d), solved by fixed-point iteration. Output: where to sample A (xy)
++// and C (zw), as offsets in search resolution pixels.
++
++#version 460 core
++
++layout(local_size_x = 8, local_size_y = 8) in;
++
++layout(set = 0, binding = 0) uniform sampler linear_sampler;
++layout(set = 0, binding = 1) uniform texture2D flow;
++layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D offsets;
++
++layout(push_constant) uniform PushConstants {
++    ivec2 grid;
++    float t;
++};
++
++const float BLOCK = 8.0;
++const int ITERATIONS = 4;
++
++void main() {
++    const ivec2 block = ivec2(gl_GlobalInvocationID.xy);
++    if (any(greaterThanEqual(block, grid))) {
++        return;
++    }
++    const vec2 centre = vec2(block) + 0.5;
++    vec2 d = vec2(0.0);
++    for (int i = 0; i < ITERATIONS; ++i) {
++        const vec2 uv = (centre - d / BLOCK) / vec2(grid);
++        d = t * textureLod(sampler2D(flow, linear_sampler), uv, 0.0).xy;
++    }
++    imageStore(offsets, block, vec4(-d, d * ((1.0 - t) / t)));
++}
+diff --git a/src/video_core/host_shaders/lemon/lemon_fg_search.comp b/src/video_core/host_shaders/lemon/lemon_fg_search.comp
+new file mode 100644
+index 0000000000000000000000000000000000000000..edbadb10a3be5b54b9975c2cc18d8dbf2a56a2a6
+--- /dev/null
++++ b/src/video_core/host_shaders/lemon/lemon_fg_search.comp
+@@ -0,0 +1,275 @@
++// SPDX-FileCopyrightText: Copyright 2026 Lemon Project
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++// Lemon frame generation: block motion search at one pyramid level, A -> C (blocks anchored on
++// A: A(x) ~ C(x + v)). One workgroup per 8x8 block, one invocation per pixel of it.
++//
++// mode 0: coarsest level, exhaustive search of +-SEARCH_RADIUS pixels plus the previous pair's
++//         vector. Each invocation scores whole candidates on its own, then the cheapest wins.
++// mode 1: a finer level, starting from the coarser level's result scaled by 2.
++// mode 2: a further pass at the same level, starting from the previous pass's result.
++// Modes 1 and 2 try the neighbours' vectors (at distance 1 and 3), the neighbourhood median and
++// the previous pair's vector, then refine the winner by +-1 pixel (3DRS-style); each candidate's
++// cost is summed across the block with subgroup adds (usually one subgroup, so no barrier).
++// The cost is the sum of absolute differences (0-255 scale) plus penalties for long vectors
++// and for vectors far from the neighbourhood median, which keep flat areas still and the field
++// smooth.
++//
++// No private arrays: indexed at run time they end up in slow memory on mobile GPUs.
++
++#version 460 core
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
++
++layout(local_size_x = 8, local_size_y = 8) in;
++
++layout(set = 0, binding = 0) uniform sampler linear_sampler;
++layout(set = 0, binding = 1) uniform texture2D luma_a;
++layout(set = 0, binding = 2) uniform texture2D luma_c;
++layout(set = 0, binding = 3) uniform texture2D field_in;
++layout(set = 0, binding = 4) uniform texture2D temporal;
++layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D field_out;
++
++layout(push_constant) uniform PushConstants {
++    ivec2 level_size;
++    ivec2 grid;
++    ivec2 in_grid;
++    int mode;
++    int use_temporal;
++    float temporal_scale;
++    float zero_bias;
++    float smooth_bias;
++    uint subpixel;
++};
++
++const int BLOCK = 8;
++const int PIXELS = BLOCK * BLOCK;
++const int SEARCH_RADIUS = 6;
++const int SEARCH_SIDE = SEARCH_RADIUS * 2 + 1;
++const int EXHAUSTIVE_CANDIDATES = SEARCH_SIDE * SEARCH_SIDE + 1; // + the temporal vector
++const int CANDIDATES_PER_INVOCATION = (EXHAUSTIVE_CANDIDATES + PIXELS - 1) / PIXELS;
++
++shared float subgroup_sums[PIXELS];
++shared float exhaustive_costs[PIXELS * CANDIDATES_PER_INVOCATION];
++shared vec4 subgroup_tensor[PIXELS];
++shared vec2 subgroup_residual[PIXELS];
++
++ivec2 block;
++vec2 position;
++vec2 inv_size;
++vec2 median;
++vec2 best;
++float best_cost;
++
++vec2 InField(ivec2 at) {
++    if (mode == 1) {
++        const ivec2 coarse = clamp(at / 2, ivec2(0), in_grid - 1);
++        return texelFetch(sampler2D(field_in, linear_sampler), coarse, 0).xy * 2.0;
++    }
++    return texelFetch(sampler2D(field_in, linear_sampler), clamp(at, ivec2(0), in_grid - 1), 0).xy;
++}
++
++vec2 TemporalField() {
++    const vec2 uv = (vec2(block) + 0.5) / vec2(grid);
++    return textureLod(sampler2D(temporal, linear_sampler), uv, 0.0).xy * temporal_scale;
++}
++
++float PixelDiff(vec2 at, vec2 v) {
++    const float a = textureLod(sampler2D(luma_a, linear_sampler), at * inv_size, 0.0).r;
++    const float c = textureLod(sampler2D(luma_c, linear_sampler), (at + v) * inv_size, 0.0).r;
++    return abs(a - c);
++}
++
++float Penalty(vec2 v, bool with_median) {
++    float penalty = zero_bias * float(BLOCK) * (abs(v.x) + abs(v.y));
++    if (with_median) {
++        const vec2 d = abs(v - median);
++        penalty += smooth_bias * float(BLOCK) * (d.x + d.y);
++    }
++    return penalty;
++}
++
++// |A - C| summed over the block, the same in every invocation.
++float BlockSad(vec2 v) {
++    float sum = subgroupAdd(PixelDiff(position, v));
++    if (gl_NumSubgroups > 1) {
++        // Smaller subgroups (Mali): add up the subgroups' sums.
++        if (subgroupElect()) {
++            subgroup_sums[gl_SubgroupID] = sum;
++        }
++        barrier();
++        sum = 0.0;
++        for (uint i = 0; i < gl_NumSubgroups; ++i) {
++            sum += subgroup_sums[i];
++        }
++        barrier();
++    }
++    return sum * 255.0;
++}
++
++void Try(vec2 v) {
++    const float cost = BlockSad(v) + Penalty(v, true);
++    if (cost < best_cost) {
++        best_cost = cost;
++        best = v;
++    }
++}
++
++// Integer steps at the finest level are four output pixels apart. Refine
++// the winning block by aligning its actual luma gradients in both axes.
++// This is run once per source pair, not once per generated output pixel.
++vec2 RefineSubpixel(vec2 v) {
++    // Partial edge blocks use clamped samples in the original SAD. They
++    // cannot provide a trustworthy gradient system, so keep their search.
++    if (any(greaterThan((block + 1) * BLOCK, level_size))) return v;
++    float sad = BlockSad(v);
++    for (int iteration = 0; iteration < 2; ++iteration) {
++        vec2 at = position + v;
++        // Every invocation takes the same branch, including on subgroup
++        // sizes below 64. No lane leaves a workgroup reduction early.
++        vec2 lo = vec2(block * BLOCK) + 0.5 + v - 0.5;
++        vec2 hi = vec2((block + 1) * BLOCK) - 0.5 + v + 0.5;
++        if (any(lessThan(lo, vec2(0.5))) ||
++            any(greaterThan(hi, vec2(level_size) - 0.5))) break;
++        float a = textureLod(sampler2D(luma_a, linear_sampler), position * inv_size, 0.0).r;
++        float c = textureLod(sampler2D(luma_c, linear_sampler), at * inv_size, 0.0).r;
++        vec2 g = vec2(
++            textureLod(sampler2D(luma_c, linear_sampler), (at + vec2(0.5, 0)) * inv_size, 0.0).r -
++            textureLod(sampler2D(luma_c, linear_sampler), (at - vec2(0.5, 0)) * inv_size, 0.0).r,
++            textureLod(sampler2D(luma_c, linear_sampler), (at + vec2(0, 0.5)) * inv_size, 0.0).r -
++            textureLod(sampler2D(luma_c, linear_sampler), (at - vec2(0, 0.5)) * inv_size, 0.0).r);
++        vec4 tensor = subgroupAdd(vec4(g.x * g.x, g.x * g.y, g.y * g.y, abs(a - c)));
++        vec2 residual = subgroupAdd(g * (a - c));
++        if (gl_NumSubgroups > 1) {
++            if (subgroupElect()) {
++                subgroup_tensor[gl_SubgroupID] = tensor;
++                subgroup_residual[gl_SubgroupID] = residual;
++            }
++            barrier();
++            tensor = vec4(0.0);
++            residual = vec2(0.0);
++            for (uint i = 0; i < gl_NumSubgroups; ++i) {
++                tensor += subgroup_tensor[i];
++                residual += subgroup_residual[i];
++            }
++            barrier();
++        }
++        float energy = tensor.x + tensor.z;
++        if (energy < 0.0001) break;
++        // A straight edge or repeating one-dimensional stripe cannot
++        // constrain two-dimensional motion. Retain its established seed.
++        if (tensor.x * tensor.z - tensor.y * tensor.y < energy * energy * 0.001) break;
++        float damping = max(0.0001, energy * 0.01);
++        float xx = tensor.x + damping, yy = tensor.z + damping;
++        float determinant = xx * yy - tensor.y * tensor.y;
++        vec2 delta = vec2(yy * residual.x - tensor.y * residual.y,
++                          xx * residual.y - tensor.y * residual.x) / determinant;
++        float distance = max(abs(delta.x), abs(delta.y));
++        delta /= max(1.0, distance / 0.5);
++        if (max(abs(delta.x), abs(delta.y)) < 0.001) break;
++        vec2 candidate = v + delta;
++        float candidateSad = BlockSad(candidate);
++        // Do not let the spatial/zero penalties pull a genuinely fractional
++        // camera displacement back onto the integer lattice.
++        if (candidateSad + 0.01 >= sad) break;
++        v = candidate;
++        sad = candidateSad;
++    }
++    return v;
++}
++
++vec2 ExhaustiveCandidate(int index) {
++    if (index == EXHAUSTIVE_CANDIDATES - 1) {
++        return TemporalField();
++    }
++    return vec2(index % SEARCH_SIDE - SEARCH_RADIUS, index / SEARCH_SIDE - SEARCH_RADIUS);
++}
++
++void Sort2(inout vec2 a, inout vec2 b) {
++    const vec2 low = min(a, b);
++    b = max(a, b);
++    a = low;
++}
++
++// Per-component median of nine vectors: the 19-exchange median network.
++vec2 Median9(vec2 p0, vec2 p1, vec2 p2, vec2 p3, vec2 p4, vec2 p5, vec2 p6, vec2 p7, vec2 p8) {
++    Sort2(p1, p2); Sort2(p4, p5); Sort2(p7, p8);
++    Sort2(p0, p1); Sort2(p3, p4); Sort2(p6, p7);
++    Sort2(p1, p2); Sort2(p4, p5); Sort2(p7, p8);
++    Sort2(p0, p3); Sort2(p5, p8); Sort2(p4, p7);
++    Sort2(p3, p6); Sort2(p1, p4); Sort2(p2, p5);
++    Sort2(p4, p7); Sort2(p4, p2); Sort2(p6, p4);
++    Sort2(p4, p2);
++    return p4;
++}
++
++void main() {
++    block = ivec2(gl_WorkGroupID.xy);
++    position = vec2(block * BLOCK + ivec2(gl_LocalInvocationID.xy)) + 0.5;
++    inv_size = 1.0 / vec2(level_size);
++    const uint invocation = gl_LocalInvocationIndex;
++
++    if (mode == 0) {
++        // Few blocks at the coarsest level: spread the candidates over the invocations instead
++        // of the pixels, so the GPU has enough work in flight.
++        const vec2 origin = vec2(block * BLOCK) + 0.5;
++        for (int k = 0; k < CANDIDATES_PER_INVOCATION; ++k) {
++            const int index = int(invocation) + k * PIXELS;
++            float cost = 3.4e38;
++            if (index < EXHAUSTIVE_CANDIDATES &&
++                (index < EXHAUSTIVE_CANDIDATES - 1 || use_temporal != 0)) {
++                const vec2 v = ExhaustiveCandidate(index);
++                float sad = 0.0;
++                for (int y = 0; y < BLOCK; ++y) {
++                    for (int x = 0; x < BLOCK; ++x) {
++                        sad += PixelDiff(origin + vec2(x, y), v);
++                    }
++                }
++                cost = sad * 255.0 + Penalty(v, false);
++            }
++            exhaustive_costs[index] = cost;
++        }
++        barrier();
++        if (invocation == 0) {
++            int winner = 0;
++            for (int i = 1; i < EXHAUSTIVE_CANDIDATES; ++i) {
++                if (exhaustive_costs[i] < exhaustive_costs[winner]) {
++                    winner = i;
++                }
++            }
++            imageStore(field_out, block, vec4(ExhaustiveCandidate(winner), 0.0, 0.0));
++        }
++        return;
++    }
++
++    const vec2 own = InField(block);
++    median = Median9(InField(block + ivec2(-1, -1)), InField(block + ivec2(0, -1)),
++                     InField(block + ivec2(1, -1)), InField(block + ivec2(-1, 0)), own,
++                     InField(block + ivec2(1, 0)), InField(block + ivec2(-1, 1)),
++                     InField(block + ivec2(0, 1)), InField(block + ivec2(1, 1)));
++    best = own;
++    best_cost = BlockSad(own) + Penalty(own, true);
++    Try(median);
++    for (int s = 1; s <= 3; s += 2) {
++        Try(InField(block + ivec2(s, 0)));
++        Try(InField(block + ivec2(-s, 0)));
++        Try(InField(block + ivec2(0, s)));
++        Try(InField(block + ivec2(0, -s)));
++    }
++    if (use_temporal != 0) {
++        Try(TemporalField());
++    }
++
++    const vec2 centre = best;
++    for (int dy = -1; dy <= 1; ++dy) {
++        for (int dx = -1; dx <= 1; ++dx) {
++            if (dx != 0 || dy != 0) {
++                Try(centre + vec2(dx, dy));
++            }
++        }
++    }
++    if (subpixel != 0u) best = RefineSubpixel(best);
++    if (invocation == 0) {
++        imageStore(field_out, block, vec4(best, 0.0, 0.0));
++    }
++}
+diff --git a/src/video_core/host_shaders/opengl_lcd_grid.frag b/src/video_core/host_shaders/opengl_lcd_grid.frag
+new file mode 100644
+index 0000000000000000000000000000000000000000..12cff3975a95da9b057d388878fcc6db6841f599
+--- /dev/null
++++ b/src/video_core/host_shaders/opengl_lcd_grid.frag
+@@ -0,0 +1,75 @@
++// Copyright 2026 Citra Emulator Project / Azahar Emulator Project
++// Licensed under GPLv2 or any later version
++// Refer to the license.txt file included.
++
++// LCD presentation filter adapted from the public-domain LCD shader by Gigaherz
++// used by melonDS-android. The modulation is driven by final framebuffer pixel
++// coordinates, not game framebuffer UVs, so game-specific texture sub-rects and
++// internal-resolution scaling cannot change the LCD lattice frequency.
++
++layout(location = 0) in vec2 frag_tex_coord;
++layout(location = 0) out vec4 color;
++
++uniform vec4 i_resolution;
++uniform vec4 o_resolution;
++uniform int layer;
++uniform int screen_id;
++uniform vec2 lcd_origin;
++uniform sampler2D color_texture;
++uniform sampler2D color_texture_r;
++
++const float PI = 3.141592654;
++const float TAU = PI * 2.0;
++const vec3 offsets = PI * vec3(1.0 / 2.0,
++                               1.0 / 2.0 - 2.0 / 3.0,
++                               1.0 / 2.0 - 4.0 / 3.0);
++
++void main() {
++    vec4 base = texture(color_texture, frag_tex_coord);
++
++    bool is_bottom = screen_id == 2;
++    vec2 native_size = is_bottom ? vec2(320.0, 240.0) : vec2(400.0, 240.0);
++
++    // While this LCD shader is active, Azahar supplies o_resolution as the
++    // physical destination rectangle size (width, height, inverse width,
++    // inverse height). Stock shaders retain Azahar's original convention.
++    vec2 display_size = max(o_resolution.xy, vec2(1.0));
++    if (display_size.x < display_size.y) {
++        native_size = native_size.yx;
++    }
++
++    // gl_FragCoord is in final presentation pixels. Across one screen rectangle
++    // this produces exactly native_size.x/y cycles regardless of source texture
++    // resolution, including 2x/4x internal rendering.
++    // Top: one square cell per native pixel at normal full-screen scale.
++    // A 1800x1080 destination gives a 4.5x4.5 physical-pixel cell.
++    // On smaller viewports cap the cell count instead of producing subpixel moire.
++    // Both seams use equal coverage; RGB stripes are deliberately subtle.
++    if (!is_bottom) {
++        vec2 pitch = max(display_size / native_size, vec2(3.5));
++        vec2 local_pixel = gl_FragCoord.xy - lcd_origin;
++        vec2 phase = fract(local_pixel / pitch);
++        vec2 edge_px = min(phase, 1.0 - phase) * pitch;
++        // Smooth 1-pixel-wide seams, symmetric at both cell edges.
++        vec2 seam = 1.0 - smoothstep(vec2(0.15), vec2(0.85), edge_px);
++        float lattice = 1.0 - 0.24 * max(seam.x, seam.y);
++        vec3 subpixel = 0.985 + 0.015 * sin(TAU * phase.x + offsets);
++        color = vec4(base.rgb * lattice * subpixel, base.a);
++        return;
++    }
++
++    // Keep the previously tuned bottom-screen grid unchanged.
++    vec2 pixel = is_bottom ? gl_FragCoord.xy - lcd_origin : gl_FragCoord.xy;
++    vec2 grid = is_bottom ? native_size * 0.80 : native_size;
++    vec2 angle = pixel * TAU * grid / display_size;
++
++    // Keep both screens at the top-screen tuning. The previous bottom-only
++    // stronger modulation made the lower panel look denser/noisier.
++    const float brighten_scanlines = 7.0;
++    const float brighten_lcd = 6.0;
++
++    float yfactor = (brighten_scanlines + sin(angle.y)) / (brighten_scanlines + 1.0);
++    vec3 xfactors = (brighten_lcd + sin(angle.x + offsets)) / (brighten_lcd + 1.0);
++
++    color = vec4(base.rgb * yfactor * xfactors, base.a);
++}
+diff --git a/src/video_core/host_shaders/vulkan_lcd_grid.frag b/src/video_core/host_shaders/vulkan_lcd_grid.frag
+new file mode 100644
+index 0000000000000000000000000000000000000000..a6b55277f88f3713d54c404a72968ef84b389aae
+--- /dev/null
++++ b/src/video_core/host_shaders/vulkan_lcd_grid.frag
+@@ -0,0 +1,89 @@
++// Copyright 2026 Citra Emulator Project / Azahar Emulator Project
++// Licensed under GPLv2 or any later version
++// Refer to the license.txt file included.
++
++// LCD presentation filter adapted from the public-domain LCD shader by Gigaherz
++// used by melonDS-android. It deliberately uses the stock Azahar presentation
++// push-constant layout so the normal Vulkan presenter remains untouched.
++
++#version 450 core
++#extension GL_ARB_separate_shader_objects : enable
++
++layout(location = 0) in vec2 frag_tex_coord;
++layout(location = 0) out vec4 color;
++
++layout(push_constant, std140) uniform DrawInfo {
++    mat4 modelview_matrix;
++    vec4 screen_rect;
++    vec4 image_size;
++    int screen_id_l;
++    int screen_id_r;
++    float output_rows;
++    int reverse_interlaced;
++};
++
++layout(set = 0, binding = 0) uniform sampler2D screen_textures[3];
++
++const float PI = 3.141592654;
++const float TAU = PI * 2.0;
++const vec3 offsets = PI * vec3(1.0 / 2.0,
++                               1.0 / 2.0 - 2.0 / 3.0,
++                               1.0 / 2.0 - 4.0 / 3.0);
++
++vec4 GetScreen(int screen_id) {
++#ifdef ARRAY_DYNAMIC_INDEX
++    return texture(screen_textures[screen_id], frag_tex_coord);
++#else
++    switch (screen_id) {
++    case 0:
++        return texture(screen_textures[0], frag_tex_coord);
++    case 1:
++        return texture(screen_textures[1], frag_tex_coord);
++    case 2:
++        return texture(screen_textures[2], frag_tex_coord);
++    }
++    return vec4(0.0);
++#endif
++}
++
++void main() {
++    vec4 base = GetScreen(screen_id_l);
++
++    bool is_bottom = screen_id_l == 2;
++    vec2 native_size = is_bottom ? vec2(320.0, 240.0) : vec2(400.0, 240.0);
++    vec2 display_size = max(screen_rect.zw, vec2(1.0));
++    if (display_size.x < display_size.y) {
++        native_size = native_size.yx;
++    }
++
++    // Top: one square cell per native pixel at normal full-screen scale.
++    // A 1800x1080 destination gives a 4.5x4.5 physical-pixel cell.
++    // On smaller viewports cap the cell count instead of producing subpixel moire.
++    // Both seams use equal coverage; RGB stripes are deliberately subtle.
++    if (!is_bottom) {
++        vec2 pitch = max(display_size / native_size, vec2(3.5));
++        vec2 local_pixel = gl_FragCoord.xy - screen_rect.xy;
++        vec2 phase = fract(local_pixel / pitch);
++        vec2 edge_px = min(phase, 1.0 - phase) * pitch;
++        // Smooth 1-pixel-wide seams, symmetric at both cell edges.
++        vec2 seam = 1.0 - smoothstep(vec2(0.15), vec2(0.85), edge_px);
++        float lattice = 1.0 - 0.24 * max(seam.x, seam.y);
++        vec3 subpixel = 0.985 + 0.015 * sin(TAU * phase.x + offsets);
++        color = vec4(base.rgb * lattice * subpixel, base.a);
++        return;
++    }
++
++    // Keep the previously tuned bottom-screen grid unchanged.
++    vec2 pixel = is_bottom ? gl_FragCoord.xy - screen_rect.xy : gl_FragCoord.xy;
++    vec2 grid = is_bottom ? native_size * 0.80 : native_size;
++    vec2 angle = pixel * TAU * grid / display_size;
++
++    // Match the top-screen modulation on the bottom screen as well.
++    const float brighten_scanlines = 7.0;
++    const float brighten_lcd = 6.0;
++
++    float yfactor = (brighten_scanlines + sin(angle.y)) / (brighten_scanlines + 1.0);
++    vec3 xfactors = (brighten_lcd + sin(angle.x + offsets)) / (brighten_lcd + 1.0);
++
++    color = vec4(base.rgb * yfactor * xfactors, base.a);
++}
+diff --git a/src/video_core/renderer_opengl/renderer_opengl.cpp b/src/video_core/renderer_opengl/renderer_opengl.cpp
+index 62639c3417d3ac9b252eaa2ba8be214ec1f80255..f3e1dd91ab9617ff468994b16136f2d1e1900899 100644
+--- a/src/video_core/renderer_opengl/renderer_opengl.cpp
++++ b/src/video_core/renderer_opengl/renderer_opengl.cpp
+@@ -19,6 +19,7 @@
+ #include "video_core/host_shaders/opengl_present_anaglyph_frag.h"
+ #include "video_core/host_shaders/opengl_present_frag.h"
+ #include "video_core/host_shaders/opengl_present_interlaced_frag.h"
++#include "video_core/host_shaders/opengl_lcd_grid_frag.h"
+ #include "video_core/host_shaders/opengl_present_vert.h"
+ 
+ namespace OpenGL {
+@@ -410,6 +411,7 @@ void RendererOpenGL::InitOpenGLObjects() {
+ void RendererOpenGL::ReloadShader(Settings::StereoRenderOption render_3d) {
+     // Link shaders and get variable locations
+     std::string shader_data = fragment_shader_precision_OES;
++    lcd_shader_active = false;
+     if (render_3d == Settings::StereoRenderOption::Anaglyph) {
+         if (Settings::values.anaglyph_shader_name.GetValue() == "Dubois (builtin)") {
+             shader_data += HostShaders::OPENGL_PRESENT_ANAGLYPH_FRAG;
+@@ -427,11 +429,14 @@ void RendererOpenGL::ReloadShader(Settings::StereoRenderOption render_3d) {
+                render_3d == Settings::StereoRenderOption::ReverseInterlaced) {
+         shader_data += HostShaders::OPENGL_PRESENT_INTERLACED_FRAG;
+     } else {
+-        if (Settings::values.pp_shader_name.GetValue() == "None (builtin)") {
++        const auto& shader_name = Settings::values.pp_shader_name.GetValue();
++        if (shader_name == "None (builtin)") {
+             shader_data += HostShaders::OPENGL_PRESENT_FRAG;
++        } else if (shader_name == "LCD Grid (builtin)") {
++            shader_data += HostShaders::OPENGL_LCD_GRID_FRAG;
++            lcd_shader_active = true;
+         } else {
+-            std::string shader_text = OpenGL::GetPostProcessingShaderCode(
+-                false, Settings::values.pp_shader_name.GetValue());
++            std::string shader_text = OpenGL::GetPostProcessingShaderCode(false, shader_name);
+             if (shader_text.empty()) {
+                 // Should probably provide some information that the shader couldn't load
+                 shader_data += HostShaders::OPENGL_PRESENT_FRAG;
+@@ -462,6 +467,8 @@ void RendererOpenGL::ReloadShader(Settings::StereoRenderOption render_3d) {
+     uniform_i_resolution = glGetUniformLocation(shader.handle, "i_resolution");
+     uniform_o_resolution = glGetUniformLocation(shader.handle, "o_resolution");
+     uniform_layer = glGetUniformLocation(shader.handle, "layer");
++    uniform_screen_id = glGetUniformLocation(shader.handle, "screen_id");
++    uniform_lcd_origin = glGetUniformLocation(shader.handle, "lcd_origin");
+     attrib_position = glGetAttribLocation(shader.handle, "vert_position");
+     attrib_tex_coord = glGetAttribLocation(shader.handle, "vert_tex_coord");
+ }
+@@ -541,6 +548,8 @@ void RendererOpenGL::ConfigureFramebufferTexture(TextureInfo& texture,
+ void RendererOpenGL::DrawSingleScreen(const ScreenInfo& screen_info, float x, float y, float w,
+                                       float h, Layout::DisplayOrientation orientation) {
+     const auto& texcoords = screen_info.display_texcoords;
++    const float output_w = w;
++    const float output_h = h;
+ 
+     std::array<ScreenRectVertex, 4> vertices;
+     switch (orientation) {
+@@ -584,12 +593,22 @@ void RendererOpenGL::DrawSingleScreen(const ScreenInfo& screen_info, float x, fl
+     }
+ 
+     const float scale_factor = GetResolutionScaleFactor().Factor();
+-    const GLuint sampler = samplers[Settings::values.filter_mode.GetValue()].handle;
++    const GLuint sampler =
++        samplers[lcd_shader_active ? 0 : Settings::values.filter_mode.GetValue()].handle;
++    if (lcd_shader_active && uniform_lcd_origin >= 0) {
++        // OpenGL window coordinates are bottom-left; layout rectangles are top-left.
++        glUniform2f(uniform_lcd_origin, x, lcd_frame_height - y - output_h);
++    }
+     glUniform4f(uniform_i_resolution, static_cast<float>(screen_info.texture.width * scale_factor),
+                 static_cast<float>(screen_info.texture.height * scale_factor),
+                 1.0f / static_cast<float>(screen_info.texture.width * scale_factor),
+                 1.0f / static_cast<float>(screen_info.texture.height * scale_factor));
+-    glUniform4f(uniform_o_resolution, h, w, 1.0f / h, 1.0f / w);
++    if (lcd_shader_active) {
++        glUniform4f(uniform_o_resolution, output_w, output_h, 1.0f / output_w,
++                    1.0f / output_h);
++    } else {
++        glUniform4f(uniform_o_resolution, h, w, 1.0f / h, 1.0f / w);
++    }
+     state.texture_units[0].texture_2d = screen_info.display_texture;
+     state.texture_units[0].sampler = sampler;
+     state.Apply();
+@@ -681,6 +700,7 @@ void RendererOpenGL::DrawSingleScreenStereo(const ScreenInfo& screen_info_l,
+  * Draws the emulated screens to the emulator window.
+  */
+ void RendererOpenGL::DrawScreens(const Layout::FramebufferLayout& layout, bool flipped) {
++    lcd_frame_height = static_cast<float>(layout.height);
+     if (settings.bg_color_update_requested.exchange(false)) {
+         // Update background color before drawing
+         glClearColor(Settings::values.bg_red.GetValue(), Settings::values.bg_green.GetValue(),
+@@ -765,6 +785,9 @@ void RendererOpenGL::DrawTopScreen(const Layout::FramebufferLayout& layout,
+     if (!layout.top_screen_enabled) {
+         return;
+     }
++    if (uniform_screen_id >= 0) {
++        glUniform1i(uniform_screen_id, 0);
++    }
+     int leftside, rightside;
+     leftside = Settings::values.swap_eyes_3d.GetValue() ? 1 : 0;
+     rightside = Settings::values.swap_eyes_3d.GetValue() ? 0 : 1;
+@@ -826,6 +849,9 @@ void RendererOpenGL::DrawBottomScreen(const Layout::FramebufferLayout& layout,
+     if (!layout.bottom_screen_enabled) {
+         return;
+     }
++    if (uniform_screen_id >= 0) {
++        glUniform1i(uniform_screen_id, 2);
++    }
+ 
+     const float bottom_screen_left = static_cast<float>(bottom_screen.left);
+     const float bottom_screen_top = static_cast<float>(bottom_screen.top);
+diff --git a/src/video_core/renderer_opengl/renderer_opengl.h b/src/video_core/renderer_opengl/renderer_opengl.h
+index 23a0513814111a4b4a8590e18cefcab541cfde2c..8b475ce0316a171f72aff47820c0806d9cc48e56 100644
+--- a/src/video_core/renderer_opengl/renderer_opengl.h
++++ b/src/video_core/renderer_opengl/renderer_opengl.h
+@@ -107,6 +107,10 @@ private:
+     GLuint uniform_i_resolution;
+     GLuint uniform_o_resolution;
+     GLuint uniform_layer;
++    GLint uniform_screen_id = -1;
++    GLint uniform_lcd_origin = -1;
++    bool lcd_shader_active = false;
++    float lcd_frame_height = 0.0f;
+ 
+     // Shader attribute input indices
+     GLuint attrib_position;
+diff --git a/src/video_core/renderer_vulkan/renderer_vulkan.cpp b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
+index f22cfdda3e9e4b27d51d5aebe60dd96f732e9627..81f63808e8e00177e5da0f0da9edb2db0cbe186b 100644
+--- a/src/video_core/renderer_vulkan/renderer_vulkan.cpp
++++ b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
+@@ -29,6 +29,7 @@
+ #include "video_core/host_shaders/vulkan_present_interlaced_frag.h"
+ #include "video_core/host_shaders/vulkan_present_light_frag.h"
+ #include "video_core/host_shaders/vulkan_present_sgsr1_frag.h"
++#include "video_core/host_shaders/vulkan_lcd_grid_frag.h"
+ #include "video_core/host_shaders/vulkan_present_vert.h"
+ 
+ #include "video_core/host_shaders/vulkan_cursor_frag.h"
+@@ -509,9 +510,10 @@ void RendererVulkan::PrepareDraw(Frame* frame, const Layout::FramebufferLayout&
+     // (Snapdragon Game Super Resolution starts from the filtered picture. A post-processing shader
+     // or a 3D mode takes the place of the upscalers, see ChoosePresentPipeline.)
+     const bool linear =
+-        Settings::values.filter_mode.GetValue() ||
+-        (Settings::values.screen_upscaling.GetValue() != Settings::ScreenUpscaling::Filter &&
+-         current_pipeline == 0);
++        current_pipeline != LCD_PIPELINE &&
++        (Settings::values.filter_mode.GetValue() ||
++         (Settings::values.screen_upscaling.GetValue() != Settings::ScreenUpscaling::Filter &&
++          current_pipeline == 0));
+     const auto present_set = present_heap.Commit();
+     for (u32 index = 0; index < screen_infos.size(); index++) {
+         // (A screen that is averaged for being shown smaller is read through the filter whatever
+@@ -614,6 +616,7 @@ void RendererVulkan::RenderToWindow(PresentWindow& window, const Layout::Framebu
+     // Nor with a post-processing shader, which is written for the size the screens are shown at.
+     // (The swapchain is made anew at the next image where it asks for another size.)
+     const bool native =
++        !window.UsesLemonFrameGeneration() &&
+         Settings::values.screen_upscaling.GetValue() == Settings::ScreenUpscaling::Filter &&
+         !Settings::values.use_integer_scaling.GetValue() &&
+         layout.render_3d_mode == Settings::StereoRenderOption::Off &&
+@@ -632,8 +635,9 @@ void RendererVulkan::RenderToWindow(PresentWindow& window, const Layout::Framebu
+     }
+     window.SetNativeScale(native_scale);
+ #endif
+-    if (!Settings::values.use_skip_duplicate_frames.GetValue() ||
+-        Core::PerfStats::game_frames_updated) {
++    const bool skip_duplicates = Settings::values.use_skip_duplicate_frames.GetValue() ||
++        window.UsesLemonFrameGeneration();
++    if (!skip_duplicates || Core::PerfStats::game_frames_updated) {
+         const bool direct = window.DrawsIntoSwapchain();
+         Frame* frame = window.GetRenderFrame();
+ 
+@@ -742,6 +746,8 @@ void RendererVulkan::CompileShaders() {
+                                               vk::ShaderStageFlagBits::eFragment, device, preamble);
+     present_shaders[AREA_PIPELINE] = Compile(HostShaders::VULKAN_PRESENT_AREA_FRAG,
+                                              vk::ShaderStageFlagBits::eFragment, device, preamble);
++    present_shaders[LCD_PIPELINE] = Compile(HostShaders::VULKAN_LCD_GRID_FRAG,
++                                 vk::ShaderStageFlagBits::eFragment, device, preamble);
+ 
+     cursor_vertex_shader =
+         Compile(HostShaders::VULKAN_CURSOR_VERT, vk::ShaderStageFlagBits::eVertex, device);
+@@ -1191,6 +1197,9 @@ u32 RendererVulkan::PipelineFor(Settings::StereoRenderOption render_3d) const {
+         return 2;
+     default:
+         // (As with OpenGL: also for the two pictures of the side by side modes)
++        if (Settings::values.pp_shader_name.GetValue() == "LCD Grid (builtin)") {
++            return LCD_PIPELINE;
++        }
+         return present_pipelines[CUSTOM_PIPELINE] ? CUSTOM_PIPELINE : 0;
+     }
+ }
+@@ -1348,6 +1357,8 @@ void RendererVulkan::DrawSingleScreen(u32 screen_id, float x, float y, float w,
+                                       Layout::DisplayOrientation orientation) {
+     const ScreenInfo& screen_info = screen_infos[screen_id];
+     const auto& texcoords = screen_info.texcoords;
++    const float layout_width = w;
++    const float layout_height = h;
+     const bool upright = orientation == Layout::DisplayOrientation::Portrait ||
+                          orientation == Layout::DisplayOrientation::PortraitFlipped;
+ 
+@@ -1382,6 +1393,17 @@ void RendererVulkan::DrawSingleScreen(u32 screen_id, float x, float y, float w,
+ 
+     draw_info.output_rows = h * output_scale;
+     draw_info.output_columns = w * output_scale;
++    if (pipeline == LCD_PIPELINE) {
++        const auto layout_point = [&](float u, float v) {
++            const auto& m = draw_info.modelview;
++            return Common::MakeVec((m[0] * u + m[4] * v + m[12] + 1.0f) * drawn_frame->width * 0.5f,
++                                   (m[1] * u + m[5] * v + m[13] + 1.0f) * drawn_frame->height * 0.5f);
++        };
++        const auto a = layout_point(x, y);
++        const auto b = layout_point(x + layout_width, y + layout_height);
++        draw_info.screen_area = Common::MakeVec(std::min(a.x, b.x), std::min(a.y, b.y),
++                                               std::abs(a.x - b.x), std::abs(a.y - b.y));
++    }
+     draw_info.screen_id_l = screen_id;
+     // (A post-processing shader's second layer is the same picture here)
+     draw_info.screen_id_r = screen_id;
+diff --git a/src/video_core/renderer_vulkan/renderer_vulkan.h b/src/video_core/renderer_vulkan/renderer_vulkan.h
+index 3ae0d3ea77d32f7ac36bfbcd3f944a7ddff44588..ccdf1903f7c1d954bc8342b99c62dbe0f59254fc 100644
+--- a/src/video_core/renderer_vulkan/renderer_vulkan.h
++++ b/src/video_core/renderer_vulkan/renderer_vulkan.h
+@@ -91,7 +91,7 @@ static_assert(sizeof(PresentUniformData) == 124,
+               "PresentUniformData does not structure in shader!");
+ 
+ class RendererVulkan : public VideoCore::RendererBase {
+-    static constexpr std::size_t PRESENT_PIPELINES = 10;
++    static constexpr std::size_t PRESENT_PIPELINES = 11;
+     /// Of those, the ones that enlarge a screen with Snapdragon Game Super Resolution
+     static constexpr u32 SGSR_PIPELINE = 3;
+     static constexpr u32 SGSR_EDGE_PIPELINE = 4;
+@@ -101,11 +101,12 @@ class RendererVulkan : public VideoCore::RendererBase {
+     /// The one for a screen shown smaller than its image: every pixel of the display the average
+     /// of the image's pixels it covers (Settings::screen_supersampling)
+     static constexpr u32 AREA_PIPELINE = 7;
++    static constexpr u32 LCD_PIPELINE = 8;
+     /// The post-processing shader of the user's choice, and the one for anaglyph 3D (from the
+     /// "shaders" folder of the user directory, see VideoCore::GetPostProcessingShaderList). Without
+     /// one, or where it does not compile, their pipelines are null.
+-    static constexpr u32 CUSTOM_PIPELINE = 8;
+-    static constexpr u32 CUSTOM_ANAGLYPH_PIPELINE = 9;
++    static constexpr u32 CUSTOM_PIPELINE = 9;
++    static constexpr u32 CUSTOM_ANAGLYPH_PIPELINE = 10;
+ 
+ public:
+     explicit RendererVulkan(Core::System& system, Pica::PicaCore& pica, Frontend::EmuWindow& window,
+diff --git a/src/video_core/renderer_vulkan/vk_lemon_fg.c b/src/video_core/renderer_vulkan/vk_lemon_fg.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..1be5625c02711e5f10a6e2162eed0620476720dc
+--- /dev/null
++++ b/src/video_core/renderer_vulkan/vk_lemon_fg.c
+@@ -0,0 +1,354 @@
++// SPDX-FileCopyrightText: Copyright 2026 Lemon Project
++// SPDX-License-Identifier: GPL-3.0-or-later
++// C port of LemonFgChain, revision 94d41268f4. The reconstruction and motion filter are adapted for this host.
++#include "video_core/renderer_vulkan/vk_lemon_fg.h"
++#include "video_core/host_shaders/lemon_fg_spv.h"
++#include <stdlib.h>
++#include <string.h>
++
++enum { LEVELS = 3, BLOCK = 8, SEARCH_REDUCTION = 4, SEARCH_STEPS = 6,
++       MAX_OUTPUTS = 3, IMAGE_COUNT = 17 };
++enum { MODE_EXHAUSTIVE, MODE_FROM_COARSER, MODE_REFINE };
++enum { LUMA, SEARCH, MEDIAN, PROJECT, GENERATE, PASS_COUNT };
++
++typedef struct { VkImage image; VkDeviceMemory memory; VkImageView view; } fg_image;
++typedef struct {
++    VkDescriptorSetLayout set_layout;
++    VkPipelineLayout layout;
++    VkPipeline pipeline;
++    uint32_t bindings, push_bytes;
++} fg_pass;
++typedef struct {
++    VkDescriptorSet set;
++    uint32_t push[12];
++    VkExtent2D grid;
++} search_step;
++
++struct lemon_fg {
++    const lemon_fg_context* context;
++    VkExtent2D extent, sizes[LEVELS], grid[LEVELS];
++    fg_pass passes[PASS_COUNT];
++    VkDescriptorPool pool;
++    PFN_vkDestroyDescriptorPool destroy_pool;
++    VkSampler sampler;
++    fg_image images[IMAGE_COUNT];
++    unsigned image_count;
++    VkImage frames[2];
++    VkDescriptorSet luma[2][LEVELS], flow_median[2], project[2];
++    VkDescriptorSet generate[2][MAX_OUTPUTS];
++    search_step steps[2][SEARCH_STEPS];
++    uint64_t last_pyramid, last_flow;
++    int initialized;
++    uint32_t refine_motion;
++    uint32_t subpixel_motion;
++};
++
++static uint32_t div_up(uint32_t size, uint32_t divisor) { return (size + divisor - 1) / divisor; }
++static VkExtent2D extent_div(VkExtent2D size, uint32_t divisor) {
++    return (VkExtent2D){div_up(size.width, divisor), div_up(size.height, divisor)};
++}
++static uint32_t bits(float f) {
++    uint32_t u;
++    memcpy(&u, &f, sizeof(u));
++    return u;
++}
++
++#define V (*fg->context)
++#define vk (fg->context->vk)
++
++static uint32_t lemon_memory_type(const lemon_fg_context *context, uint32_t bits,
++                                  VkMemoryPropertyFlags flags) {
++    for (uint32_t i = 0; i < context->memory.memoryTypeCount; i++) {
++        if ((bits & (1u << i)) &&
++            (context->memory.memoryTypes[i].propertyFlags & flags) == flags) return i;
++    }
++    return UINT32_MAX;
++}
++
++int lemon_fg_supported(const lemon_fg_context* context) {
++    lemon_fg temp = {.context = context};
++    const lemon_fg* fg = &temp;
++    VkPhysicalDeviceSubgroupProperties subgroup = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
++    VkPhysicalDeviceProperties2 props = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &subgroup};
++    vk.vkGetPhysicalDeviceProperties2(V.pd, &props);
++    const VkSubgroupFeatureFlags required = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
++    if (!(subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) ||
++        (subgroup.supportedOperations & required) != required) return 0;
++    const VkFormat formats[] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT};
++    for (unsigned i = 0; i < sizeof(formats) / sizeof(formats[0]); ++i) {
++        VkFormatProperties fp;
++        vk.vkGetPhysicalDeviceFormatProperties(V.pd, formats[i], &fp);
++        const VkFormatFeatureFlags features = VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
++        if ((fp.optimalTilingFeatures & features) != features) return 0;
++    }
++    return 1;
++}
++
++static const VkDescriptorType binding_types[] = {
++    VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
++};
++
++static VkResult make_pass(lemon_fg *fg, fg_pass *pass, const uint32_t *words, size_t bytes, uint32_t bindings, uint32_t push_words) {
++    VkDescriptorSetLayoutBinding types[6];
++    for (uint32_t i = 0; i < bindings; ++i) {
++        VkDescriptorType type = binding_types[i == 0 ? 0 : i == bindings - 1 ? 2 : 1];
++        types[i] = (VkDescriptorSetLayoutBinding){i, type, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL};
++    }
++    pass->bindings = bindings;
++    pass->push_bytes = push_words * sizeof(uint32_t);
++    VkDescriptorSetLayoutCreateInfo dsl = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
++        .bindingCount = bindings, .pBindings = types};
++    VkResult r = vk.vkCreateDescriptorSetLayout(V.dev, &dsl, NULL, &pass->set_layout);
++    VkPushConstantRange range = {VK_SHADER_STAGE_COMPUTE_BIT, 0, pass->push_bytes};
++    VkPipelineLayoutCreateInfo layout = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
++        .setLayoutCount = 1, .pSetLayouts = &pass->set_layout, .pushConstantRangeCount = 1, .pPushConstantRanges = &range};
++    if (!r) r = vk.vkCreatePipelineLayout(V.dev, &layout, NULL, &pass->layout);
++    if (r) return r;
++
++    VkShaderModule module = VK_NULL_HANDLE;
++    VkShaderModuleCreateInfo shader = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
++        .codeSize = bytes, .pCode = words};
++    r = vk.vkCreateShaderModule(V.dev, &shader, NULL, &module);
++    if (r) return r;
++    VkComputePipelineCreateInfo pipeline = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
++        .stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT,
++                  .module = module, .pName = "main"}, .layout = pass->layout};
++    r = vk.vkCreateComputePipelines(V.dev, VK_NULL_HANDLE, 1, &pipeline, NULL, &pass->pipeline);
++    vk.vkDestroyShaderModule(V.dev, module, NULL);
++    return r;
++}
++
++static VkResult make_image(lemon_fg *fg, VkExtent2D size, VkFormat format, VkImageUsageFlags usage, VkImageView *view) {
++    fg_image *im = &fg->images[fg->image_count++];
++    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
++        .format = format, .extent = {size.width, size.height, 1}, .mipLevels = 1, .arrayLayers = 1,
++        .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = usage};
++    VkResult r = vk.vkCreateImage(V.dev, &ci, NULL, &im->image);
++    if (r) return r;
++    VkMemoryRequirements mr;
++    vk.vkGetImageMemoryRequirements(V.dev, im->image, &mr);
++    const uint32_t type = lemon_memory_type(fg->context, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
++    if (type == UINT32_MAX) return VK_ERROR_FEATURE_NOT_PRESENT;
++    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++        .allocationSize = mr.size, .memoryTypeIndex = type};
++    r = vk.vkAllocateMemory(V.dev, &ai, NULL, &im->memory);
++    if (!r) r = vk.vkBindImageMemory(V.dev, im->image, im->memory, 0);
++    VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
++        .image = im->image, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = format,
++        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
++    if (!r) r = vk.vkCreateImageView(V.dev, &vi, NULL, &im->view);
++    *view = im->view;
++    return r;
++}
++
++static VkResult make_set(lemon_fg *fg, unsigned which, VkDescriptorSet *set, const VkImageView *views) {
++    const fg_pass *pass = &fg->passes[which];
++    VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
++        .descriptorPool = fg->pool, .descriptorSetCount = 1, .pSetLayouts = &pass->set_layout};
++    VkResult r = vk.vkAllocateDescriptorSets(V.dev, &ai, set);
++    if (r) return r;
++    VkDescriptorImageInfo info[6] = {{.sampler = fg->sampler}};
++    VkWriteDescriptorSet writes[6];
++    for (uint32_t i = 0; i < pass->bindings; ++i) {
++        if (i) info[i] = (VkDescriptorImageInfo){.imageView = views[i - 1], .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
++        VkDescriptorType type = binding_types[i == 0 ? 0 : i == pass->bindings - 1 ? 2 : 1];
++        writes[i] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
++            .dstSet = *set, .dstBinding = i, .descriptorCount = 1, .descriptorType = type, .pImageInfo = &info[i]};
++    }
++    vk.vkUpdateDescriptorSets(V.dev, pass->bindings, writes, 0, NULL);
++    return VK_SUCCESS;
++}
++
++typedef struct { unsigned level, mode, in_level, in_field, out_field; } search_pass;
++static const search_pass search_order[SEARCH_STEPS] = {
++    {2, MODE_EXHAUSTIVE,   2, 1, 0},
++    {2, MODE_REFINE,       2, 0, 1},
++    {2, MODE_REFINE,       2, 1, 0},
++    {1, MODE_FROM_COARSER, 2, 0, 0},
++    {1, MODE_REFINE,       1, 0, 1},
++    {0, MODE_FROM_COARSER, 1, 1, 0},
++};
++
++static VkResult make_resources(lemon_fg *fg, const VkImageView *outputs, unsigned output_count) {
++    const VkFormat work_format = VK_FORMAT_R16G16B16A16_SFLOAT;
++    const VkImageUsageFlags work = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
++    VkImageView frames[2], pyramid[2][LEVELS], fields[LEVELS][2], flows[2], offsets;
++    VkResult r;
++#define MAKE(dest, size, format, usage) do { r = make_image(fg, size, format, usage, &dest); if (r) return r; } while (0)
++    for (unsigned i = 0; i < 2; ++i) {
++        MAKE(frames[i], fg->extent, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
++        fg->frames[i] = fg->images[fg->image_count - 1].image;
++        for (unsigned level = 0; level < LEVELS; ++level) {
++            MAKE(pyramid[i][level], fg->sizes[level], work_format, work);
++            MAKE(fields[level][i], fg->grid[level], work_format, work);
++        }
++        MAKE(flows[i], fg->grid[0], work_format, work);
++    }
++    MAKE(offsets, fg->grid[0], work_format, work);
++#undef MAKE
++
++#define SET(pass, dest, ...) do { r = make_set(fg, pass, &dest, (VkImageView[]){__VA_ARGS__}); if (r) return r; } while (0)
++    for (unsigned slot = 0; slot < 2; ++slot) {
++        unsigned prev = 1 - slot;
++        SET(LUMA, fg->luma[slot][0], frames[slot], pyramid[slot][0]);
++        for (unsigned level = 1; level < LEVELS; ++level)
++            SET(LUMA, fg->luma[slot][level], pyramid[slot][level - 1], pyramid[slot][level]);
++        for (unsigned i = 0; i < SEARCH_STEPS; ++i) {
++            const search_pass *p = &search_order[i];
++            search_step *step = &fg->steps[slot][i];
++            unsigned l = p->level;
++            step->grid = fg->grid[l];
++            SET(SEARCH, step->set, pyramid[prev][l], pyramid[slot][l], fields[p->in_level][p->in_field],
++                flows[prev], fields[l][p->out_field]);
++            const uint32_t push[] = {fg->sizes[l].width, fg->sizes[l].height, fg->grid[l].width, fg->grid[l].height,
++                fg->grid[p->in_level].width, fg->grid[p->in_level].height, p->mode, 0,
++                bits(1.0f / (float)(1u << l)), bits(0.2f), bits(1.0f), l == 0 && fg->subpixel_motion};
++            memcpy(step->push, push, sizeof(push));
++        }
++        SET(MEDIAN, fg->flow_median[slot], fields[0][0], pyramid[prev][0], pyramid[slot][0], flows[slot]);
++        SET(PROJECT, fg->project[slot], flows[slot], offsets);
++        for (unsigned i = 0; i < output_count; ++i)
++            SET(GENERATE, fg->generate[slot][i], frames[prev], frames[slot], offsets, outputs[i]);
++    }
++#undef SET
++    return VK_SUCCESS;
++}
++
++lemon_fg *lemon_fg_new(const lemon_fg_context *context, VkExtent2D extent, const VkImageView *outputs, unsigned output_count) {
++    if (!extent.width || !extent.height || !output_count || output_count > MAX_OUTPUTS) return NULL;
++    lemon_fg *fg = calloc(1, sizeof(*fg));
++    if (!fg) return NULL;
++    fg->context = context;
++    fg->extent = extent;
++    fg->refine_motion = 1;
++    fg->subpixel_motion = 1;
++    fg->sizes[0] = extent_div(extent, SEARCH_REDUCTION);
++    for (unsigned level = 0; level < LEVELS; ++level) {
++        if (level) fg->sizes[level] = extent_div(fg->sizes[level - 1], 2);
++        fg->grid[level] = extent_div(fg->sizes[level], BLOCK);
++    }
++    fg->last_pyramid = fg->last_flow = UINT64_MAX;
++    fg->destroy_pool = vk.vkDestroyDescriptorPool;
++    if (!fg->destroy_pool) { free(fg); return NULL; }
++    VkDescriptorPoolSize sizes[] = {
++        {VK_DESCRIPTOR_TYPE_SAMPLER, 1024}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1024}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1024},
++    };
++    VkDescriptorPoolCreateInfo pi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
++        .maxSets = 256, .poolSizeCount = 3, .pPoolSizes = sizes};
++    VkResult r = vk.vkCreateDescriptorPool(V.dev, &pi, NULL, &fg->pool);
++    VkSamplerCreateInfo si = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
++        .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR, .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
++        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
++        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .compareOp = VK_COMPARE_OP_NEVER, .maxLod = VK_LOD_CLAMP_NONE,
++        .borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK};
++    if (!r) r = vk.vkCreateSampler(V.dev, &si, NULL, &fg->sampler);
++#define PASS(pass, code, bindings, words) if (!r) r = make_pass(fg, &fg->passes[pass], code, sizeof(code), bindings, words)
++    PASS(LUMA, lemon_fg_luma_spv, 3, 5);
++    PASS(SEARCH, lemon_fg_search_spv, 6, 12);
++    PASS(MEDIAN, lemon_fg_median_spv, 5, 5);
++    PASS(PROJECT, lemon_fg_project_spv, 3, 3);
++    PASS(GENERATE, lemon_fg_generate_spv, 5, 8);
++#undef PASS
++    if (!r) r = make_resources(fg, outputs, output_count);
++    if (r) {
++        lemon_fg_free(fg);
++        return NULL;
++    }
++    return fg;
++}
++
++void lemon_fg_free(lemon_fg *fg) {
++    if (!fg) return;
++    if (fg->pool) fg->destroy_pool(V.dev, fg->pool, NULL);
++    for (unsigned i = 0; i < PASS_COUNT; ++i) {
++        fg_pass *p = &fg->passes[i];
++        if (p->pipeline) vk.vkDestroyPipeline(V.dev, p->pipeline, NULL);
++        if (p->layout) vk.vkDestroyPipelineLayout(V.dev, p->layout, NULL);
++        if (p->set_layout) vk.vkDestroyDescriptorSetLayout(V.dev, p->set_layout, NULL);
++    }
++    if (fg->sampler) vk.vkDestroySampler(V.dev, fg->sampler, NULL);
++    for (unsigned i = 0; i < fg->image_count; ++i) {
++        const fg_image *im = &fg->images[i];
++        if (im->view) vk.vkDestroyImageView(V.dev, im->view, NULL);
++        if (im->image) vk.vkDestroyImage(V.dev, im->image, NULL);
++        if (im->memory) vk.vkFreeMemory(V.dev, im->memory, NULL);
++    }
++    free(fg);
++}
++
++void lemon_fg_begin(lemon_fg *fg, VkCommandBuffer cb, const VkImage *outputs, unsigned output_count) {
++    if (fg->initialized) return;
++    VkImageMemoryBarrier barriers[IMAGE_COUNT + MAX_OUTPUTS];
++    for (unsigned i = 0; i < fg->image_count + output_count; ++i) {
++        barriers[i] = (VkImageMemoryBarrier){VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
++            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
++            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .image = i < fg->image_count ? fg->images[i].image : outputs[i - fg->image_count],
++            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
++    }
++    vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
++        0, 0, NULL, 0, NULL, fg->image_count + output_count, barriers);
++    fg->initialized = 1;
++}
++
++VkImage lemon_fg_input(const lemon_fg *fg, uint64_t count) { return fg->frames[count % 2]; }
++
++static void run(lemon_fg *fg, VkCommandBuffer cb, unsigned which, VkDescriptorSet set,
++                const uint32_t *push, VkExtent2D groups) {
++    const fg_pass *pass = &fg->passes[which];
++    vk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pass->pipeline);
++    vk.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pass->layout, 0, 1, &set, 0, NULL);
++    vk.vkCmdPushConstants(cb, pass->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pass->push_bytes, push);
++    vk.vkCmdDispatch(cb, groups.width, groups.height, 1);
++    const VkMemoryBarrier barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
++        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
++    vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++        0, 1, &barrier, 0, NULL, 0, NULL);
++}
++
++static void build_pyramid(lemon_fg *fg, VkCommandBuffer cb, unsigned slot) {
++    VkExtent2D input = fg->extent;
++    for (unsigned level = 0; level < LEVELS; ++level) {
++        VkExtent2D size = fg->sizes[level];
++        const uint32_t push[] = {input.width, input.height, size.width, size.height, level != 0};
++        run(fg, cb, LUMA, fg->luma[slot][level], push, extent_div(size, 8));
++        input = size;
++    }
++}
++
++void lemon_fg_shared(lemon_fg *fg, VkCommandBuffer cb, uint64_t count) {
++    const VkMemoryBarrier input = {VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT};
++    vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++        0, 1, &input, 0, NULL, 0, NULL);
++    const unsigned slot = count % 2;
++    if (fg->last_pyramid + 1 != count) build_pyramid(fg, cb, 1 - slot);
++    build_pyramid(fg, cb, slot);
++    fg->last_pyramid = count;
++
++    for (unsigned i = 0; i < SEARCH_STEPS; ++i) {
++        search_step *step = &fg->steps[slot][i];
++        step->push[7] = fg->last_flow + 1 == count;
++        run(fg, cb, SEARCH, step->set, step->push, step->grid);
++    }
++    const uint32_t median[] = {fg->grid[0].width, fg->grid[0].height,
++        fg->sizes[0].width, fg->sizes[0].height, fg->refine_motion};
++    run(fg, cb, MEDIAN, fg->flow_median[slot], median, extent_div(fg->grid[0], 8));
++    fg->last_flow = count;
++
++}
++
++void lemon_fg_generate(lemon_fg *fg, VkCommandBuffer cb, uint64_t count, unsigned generations, unsigned generation) {
++    const unsigned slot = count % 2;
++    uint32_t phase = bits((float)(generation + 1) / (float)(generations + 1));
++    const uint32_t project[] = {fg->grid[0].width, fg->grid[0].height, phase};
++    const VkExtent2D groups = extent_div(fg->grid[0], 8);
++    run(fg, cb, PROJECT, fg->project[slot], project, groups);
++
++    const uint32_t generate[] = {fg->extent.width, fg->extent.height, fg->sizes[0].width, fg->sizes[0].height,
++        fg->grid[0].width, fg->grid[0].height, phase, fg->refine_motion};
++    run(fg, cb, GENERATE, fg->generate[slot][generation], generate,
++        (VkExtent2D){div_up(fg->extent.width, 16), div_up(fg->extent.height, 8)});
++}
+diff --git a/src/video_core/renderer_vulkan/vk_lemon_fg.h b/src/video_core/renderer_vulkan/vk_lemon_fg.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6d4e3486815a0f04754003117f9fcf88a7378656
+--- /dev/null
++++ b/src/video_core/renderer_vulkan/vk_lemon_fg.h
+@@ -0,0 +1,64 @@
++// Lemon FG Vulkan compute implementation adapted from our Peanuts Native port.
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++
++#include <stdint.h>
++#include <vulkan/vulkan.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef struct lemon_vk_functions {
++    PFN_vkAllocateDescriptorSets vkAllocateDescriptorSets;
++    PFN_vkAllocateMemory vkAllocateMemory;
++    PFN_vkBindImageMemory vkBindImageMemory;
++    PFN_vkCmdBindDescriptorSets vkCmdBindDescriptorSets;
++    PFN_vkCmdBindPipeline vkCmdBindPipeline;
++    PFN_vkCmdDispatch vkCmdDispatch;
++    PFN_vkCmdPipelineBarrier vkCmdPipelineBarrier;
++    PFN_vkCmdPushConstants vkCmdPushConstants;
++    PFN_vkCreateComputePipelines vkCreateComputePipelines;
++    PFN_vkCreateDescriptorPool vkCreateDescriptorPool;
++    PFN_vkCreateDescriptorSetLayout vkCreateDescriptorSetLayout;
++    PFN_vkCreateImage vkCreateImage;
++    PFN_vkCreateImageView vkCreateImageView;
++    PFN_vkCreatePipelineLayout vkCreatePipelineLayout;
++    PFN_vkCreateSampler vkCreateSampler;
++    PFN_vkCreateShaderModule vkCreateShaderModule;
++    PFN_vkDestroyDescriptorPool vkDestroyDescriptorPool;
++    PFN_vkDestroyDescriptorSetLayout vkDestroyDescriptorSetLayout;
++    PFN_vkDestroyImage vkDestroyImage;
++    PFN_vkDestroyImageView vkDestroyImageView;
++    PFN_vkDestroyPipeline vkDestroyPipeline;
++    PFN_vkDestroyPipelineLayout vkDestroyPipelineLayout;
++    PFN_vkDestroySampler vkDestroySampler;
++    PFN_vkDestroyShaderModule vkDestroyShaderModule;
++    PFN_vkFreeMemory vkFreeMemory;
++    PFN_vkGetImageMemoryRequirements vkGetImageMemoryRequirements;
++    PFN_vkGetPhysicalDeviceFormatProperties vkGetPhysicalDeviceFormatProperties;
++    PFN_vkGetPhysicalDeviceProperties2 vkGetPhysicalDeviceProperties2;
++    PFN_vkUpdateDescriptorSets vkUpdateDescriptorSets;
++} lemon_vk_functions;
++
++typedef struct lemon_fg_context {
++    VkPhysicalDevice pd;
++    VkDevice dev;
++    VkPhysicalDeviceMemoryProperties memory;
++    lemon_vk_functions vk;
++} lemon_fg_context;
++
++typedef struct lemon_fg lemon_fg;
++int lemon_fg_supported(const lemon_fg_context* context);
++lemon_fg* lemon_fg_new(const lemon_fg_context* context, VkExtent2D extent,
++                       const VkImageView* outputs, unsigned output_count);
++void lemon_fg_free(lemon_fg* fg);
++void lemon_fg_begin(lemon_fg* fg, VkCommandBuffer cmdbuf, const VkImage* outputs,
++                    unsigned output_count);
++VkImage lemon_fg_input(const lemon_fg* fg, uint64_t serial);
++void lemon_fg_shared(lemon_fg* fg, VkCommandBuffer cmdbuf, uint64_t serial);
++void lemon_fg_generate(lemon_fg* fg, VkCommandBuffer cmdbuf, uint64_t serial,
++                       unsigned generations, unsigned generation);
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/video_core/renderer_vulkan/vk_lemon_fg_present.cpp b/src/video_core/renderer_vulkan/vk_lemon_fg_present.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..26d4c4fb165d11369c0a2965f01160bcbe86fc95
+--- /dev/null
++++ b/src/video_core/renderer_vulkan/vk_lemon_fg_present.cpp
+@@ -0,0 +1,292 @@
++// Vulkan compute bridge for our Peanuts Native Lemon FG chain.
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++#include <algorithm>
++#include <bitset>
++#include <limits>
++#include "common/logging/log.h"
++#include "video_core/renderer_vulkan/vk_instance.h"
++#include "video_core/renderer_vulkan/vk_memory_util.h"
++#include "video_core/renderer_vulkan/vk_lemon_fg_present.h"
++#include "video_core/renderer_vulkan/vk_present_window.h"
++#include "video_core/renderer_vulkan/vk_scheduler.h"
++
++namespace Vulkan {
++namespace {
++constexpr unsigned kOutputs = 3;
++}
++
++LemonFrameGenerator::LemonFrameGenerator(const Instance& instance_, Scheduler& scheduler_)
++    : instance{instance_}, scheduler{scheduler_} {
++    context.dev = static_cast<VkDevice>(instance.GetDevice());
++    context.pd = static_cast<VkPhysicalDevice>(instance.GetPhysicalDevice());
++    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceMemoryProperties(context.pd, &context.memory);
++#define LEMON_DISPATCH(name) context.vk.vk##name = VULKAN_HPP_DEFAULT_DISPATCHER.vk##name
++    LEMON_DISPATCH(AllocateDescriptorSets);
++    LEMON_DISPATCH(AllocateMemory);
++    LEMON_DISPATCH(BindImageMemory);
++    LEMON_DISPATCH(CmdBindDescriptorSets);
++    LEMON_DISPATCH(CmdBindPipeline);
++    LEMON_DISPATCH(CmdDispatch);
++    LEMON_DISPATCH(CmdPipelineBarrier);
++    LEMON_DISPATCH(CmdPushConstants);
++    LEMON_DISPATCH(CreateComputePipelines);
++    LEMON_DISPATCH(CreateDescriptorPool);
++    LEMON_DISPATCH(CreateDescriptorSetLayout);
++    LEMON_DISPATCH(CreateImage);
++    LEMON_DISPATCH(CreateImageView);
++    LEMON_DISPATCH(CreatePipelineLayout);
++    LEMON_DISPATCH(CreateSampler);
++    LEMON_DISPATCH(CreateShaderModule);
++    LEMON_DISPATCH(DestroyDescriptorPool);
++    LEMON_DISPATCH(DestroyDescriptorSetLayout);
++    LEMON_DISPATCH(DestroyImage);
++    LEMON_DISPATCH(DestroyImageView);
++    LEMON_DISPATCH(DestroyPipeline);
++    LEMON_DISPATCH(DestroyPipelineLayout);
++    LEMON_DISPATCH(DestroySampler);
++    LEMON_DISPATCH(DestroyShaderModule);
++    LEMON_DISPATCH(FreeMemory);
++    LEMON_DISPATCH(GetImageMemoryRequirements);
++    LEMON_DISPATCH(GetPhysicalDeviceFormatProperties);
++    LEMON_DISPATCH(GetPhysicalDeviceProperties2);
++    LEMON_DISPATCH(UpdateDescriptorSets);
++#undef LEMON_DISPATCH
++    supported = lemon_fg_supported(&context) != 0;
++    LOG_INFO(Render_Vulkan, "Lemon FG compute support: {}", supported ? "yes" : "no");
++}
++
++LemonFrameGenerator::~LemonFrameGenerator() {
++    Destroy();
++}
++
++void LemonFrameGenerator::Destroy() {
++    const vk::Device device = instance.GetDevice();
++    if (compute_done) {
++        // The submission may still read internal data or write generated images.
++        device.waitForFences(compute_done, VK_TRUE, std::numeric_limits<u64>::max());
++    }
++    if (chain) {
++        lemon_fg_free(chain);
++        chain = nullptr;
++    }
++    for (auto& out : outputs) {
++        if (out.view) device.destroyImageView(out.view);
++        if (out.image) device.destroyImage(out.image);
++        if (out.memory) device.freeMemory(out.memory);
++        out = {};
++    }
++    if (compute_ready) device.destroySemaphore(compute_ready);
++    if (compute_done) device.destroyFence(compute_done);
++    if (command_pool) device.destroyCommandPool(command_pool);
++    command_pool = nullptr;
++    compute_cmdbuf = nullptr;
++    compute_done = nullptr;
++    compute_ready = nullptr;
++    width = height = 0;
++    serial = 0;
++}
++
++bool LemonFrameGenerator::Create(u32 w, u32 h, vk::Format format) {
++    const vk::Device device = instance.GetDevice();
++    if (w < 64 || h < 64) return false;
++    const auto src_features = instance.GetPhysicalDevice().getFormatProperties(format).optimalTilingFeatures;
++    const auto dst_features = instance.GetPhysicalDevice().getFormatProperties(
++        vk::Format::eR8G8B8A8Unorm).optimalTilingFeatures;
++    if (!(src_features & vk::FormatFeatureFlagBits::eBlitSrc) ||
++        !(dst_features & vk::FormatFeatureFlagBits::eBlitDst)) {
++        LOG_WARNING(Render_Vulkan, "Lemon FG disabled: source/destination blit unsupported");
++        return false;
++    }
++    width = w;
++    height = h;
++    source_format = format;
++    try {
++        const vk::CommandPoolCreateInfo pool_info{
++            .flags = vk::CommandPoolCreateFlagBits::eResetCommandBuffer |
++                     vk::CommandPoolCreateFlagBits::eTransient,
++            .queueFamilyIndex = instance.GetGraphicsQueueFamilyIndex(),
++        };
++        command_pool = device.createCommandPool(pool_info);
++        const vk::CommandBufferAllocateInfo alloc{
++            .commandPool = command_pool,
++            .level = vk::CommandBufferLevel::ePrimary,
++            .commandBufferCount = 1,
++        };
++        compute_cmdbuf = device.allocateCommandBuffers(alloc)[0];
++        compute_done = device.createFence({.flags = vk::FenceCreateFlagBits::eSignaled});
++        compute_ready = device.createSemaphore({});
++        const vk::PhysicalDeviceMemoryProperties props =
++            instance.GetPhysicalDevice().getMemoryProperties();
++        for (auto& out : outputs) {
++            const vk::ImageCreateInfo info{
++                .imageType = vk::ImageType::e2D,
++                .format = vk::Format::eR8G8B8A8Unorm,
++                .extent = {w, h, 1},
++                .mipLevels = 1,
++                .arrayLayers = 1,
++                .samples = vk::SampleCountFlagBits::e1,
++                .tiling = vk::ImageTiling::eOptimal,
++                .usage = vk::ImageUsageFlagBits::eStorage |
++                         vk::ImageUsageFlagBits::eTransferSrc,
++            };
++            out.image = device.createImage(info);
++            const auto mem_req = device.getImageMemoryRequirements(out.image);
++            auto type = FindMemoryType(props, vk::MemoryPropertyFlagBits::eDeviceLocal,
++                                       std::bitset<32>{mem_req.memoryTypeBits});
++            if (!type) {
++                LOG_WARNING(Render_Vulkan, "Lemon FG device-local output memory unavailable");
++                return false;
++            }
++            out.memory = device.allocateMemory({.allocationSize = mem_req.size,
++                                                .memoryTypeIndex = *type});
++            device.bindImageMemory(out.image, out.memory, 0);
++            out.view = device.createImageView({
++                .image = out.image,
++                .viewType = vk::ImageViewType::e2D,
++                .format = vk::Format::eR8G8B8A8Unorm,
++                .subresourceRange = {.aspectMask = vk::ImageAspectFlagBits::eColor,
++                                     .levelCount = 1, .layerCount = 1},
++            });
++        }
++        std::array<VkImageView, kOutputs> views{};
++        for (unsigned i = 0; i < kOutputs; ++i) {
++            views[i] = static_cast<VkImageView>(outputs[i].view);
++        }
++        chain = lemon_fg_new(&context, {w, h}, views.data(), kOutputs);
++        if (!chain) {
++            LOG_WARNING(Render_Vulkan, "Lemon FG pipeline initialization failed");
++            return false;
++        }
++        return true;
++    } catch (const vk::SystemError& error) {
++        LOG_WARNING(Render_Vulkan, "Lemon FG initialization failed: {}", error.what());
++        return false;
++    }
++}
++
++bool LemonFrameGenerator::Ensure(u32 w, u32 h, vk::Format format) {
++    if (!supported) return false;
++    if (chain && width == w && height == h && source_format == format) return true;
++    if (chain || command_pool) {
++        std::scoped_lock submit_lock{scheduler.submit_mutex};
++        instance.GetGraphicsQueue().waitIdle();
++        Destroy();
++    }
++    if (Create(w, h, format)) return true;
++    Destroy();
++    supported = false; // Don't keep failing to allocate every frame.
++    return false;
++}
++
++void LemonFrameGenerator::ResetHistory() {
++    // A gap in rendering invalidates motion history. Recreation guarantees that
++    // the next pair will rebuild all pyramids and motion fields from scratch.
++    if (!chain) return;
++    std::scoped_lock submit_lock{scheduler.submit_mutex};
++    instance.GetGraphicsQueue().waitIdle();
++    const u32 w = width, h = height;
++    const auto format = source_format;
++    Destroy();
++    if (!Create(w, h, format)) {
++        Destroy();
++        supported = false;
++    }
++}
++
++void LemonFrameGenerator::CopyInput(vk::CommandBuffer cb, const Frame* frame, u64 number) {
++    const vk::Image destination{lemon_fg_input(chain, number)};
++    const vk::ImageBlit region{
++        .srcSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1},
++        .srcOffsets = std::array<vk::Offset3D, 2>{
++            vk::Offset3D{0, 0, 0},
++            vk::Offset3D{static_cast<s32>(frame->width), static_cast<s32>(frame->height), 1}},
++        .dstSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1},
++        .dstOffsets = std::array<vk::Offset3D, 2>{
++            vk::Offset3D{0, 0, 0},
++            vk::Offset3D{static_cast<s32>(width), static_cast<s32>(height), 1}},
++    };
++    cb.blitImage(frame->image, vk::ImageLayout::eTransferSrcOptimal, destination,
++                 vk::ImageLayout::eGeneral, region, vk::Filter::eNearest);
++}
++
++bool LemonFrameGenerator::Generate(Frame* previous, Frame* current, unsigned count,
++                                    bool previous_already_copied) {
++    if (!chain || !count || count > kOutputs) return false;
++    const auto device = instance.GetDevice();
++    if (device.waitForFences(compute_done, VK_TRUE, std::numeric_limits<u64>::max()) !=
++        vk::Result::eSuccess) return false;
++    device.resetFences(compute_done);
++    compute_cmdbuf.reset({});
++    compute_cmdbuf.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
++
++    std::array<VkImage, kOutputs> images{};
++    for (unsigned i = 0; i < kOutputs; ++i) {
++        images[i] = static_cast<VkImage>(outputs[i].image);
++    }
++    lemon_fg_begin(chain, static_cast<VkCommandBuffer>(compute_cmdbuf), images.data(), kOutputs);
++    // Internal alternating source slots were sampled during the previous
++    // generation. Synchronize that sampling before writing the next source.
++    const vk::MemoryBarrier source_reuse{
++        .srcAccessMask = vk::AccessFlagBits::eShaderRead,
++        .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
++    };
++    compute_cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
++                                   vk::PipelineStageFlagBits::eTransfer, {}, source_reuse, {}, {});
++    // Previously presented generated outputs were read by transfer. Those reads
++    // must finish before Lemon overwrites its storage output images.
++    const vk::MemoryBarrier reuse{
++        .srcAccessMask = vk::AccessFlagBits::eTransferRead,
++        .dstAccessMask = vk::AccessFlagBits::eShaderWrite,
++    };
++    compute_cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
++                                   vk::PipelineStageFlagBits::eComputeShader, {}, reuse, {}, {});
++    if (!previous_already_copied) {
++        CopyInput(compute_cmdbuf, previous, serial++);
++    }
++    const u64 this_serial = serial++;
++    CopyInput(compute_cmdbuf, current, this_serial);
++    lemon_fg_shared(chain, static_cast<VkCommandBuffer>(compute_cmdbuf), this_serial);
++    for (unsigned i = 0; i < count; ++i) {
++        lemon_fg_generate(chain, static_cast<VkCommandBuffer>(compute_cmdbuf),
++                          this_serial, count, i);
++    }
++    const vk::MemoryBarrier output_ready{
++        .srcAccessMask = vk::AccessFlagBits::eShaderWrite,
++        .dstAccessMask = vk::AccessFlagBits::eTransferRead,
++    };
++    compute_cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
++                                   vk::PipelineStageFlagBits::eTransfer, {}, output_ready, {}, {});
++    compute_cmdbuf.end();
++    std::array<vk::Semaphore, 2> semaphores{};
++    unsigned waits = 0;
++    if (!previous_already_copied) semaphores[waits++] = previous->render_ready;
++    semaphores[waits++] = current->render_ready;
++    const std::array<vk::PipelineStageFlags, 2> wait_stages{
++        vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer};
++    const vk::SubmitInfo submit{
++        .waitSemaphoreCount = waits,
++        .pWaitSemaphores = semaphores.data(),
++        .pWaitDstStageMask = wait_stages.data(),
++        .commandBufferCount = 1,
++        .pCommandBuffers = &compute_cmdbuf,
++        .signalSemaphoreCount = 1,
++        .pSignalSemaphores = &compute_ready,
++    };
++    std::scoped_lock submit_lock{scheduler.submit_mutex};
++    try {
++        instance.GetGraphicsQueue().submit(submit, compute_done);
++    } catch (const vk::SystemError& error) {
++        LOG_WARNING(Render_Vulkan, "Lemon FG compute submission failed: {}", error.what());
++        return false;
++    }
++    previous->fg_render_ready_consumed = true;
++    current->fg_render_ready_consumed = true;
++    return true;
++}
++
++vk::Image LemonFrameGenerator::Output(unsigned index) const {
++    return index < kOutputs ? outputs[index].image : vk::Image{};
++}
++
++} // namespace Vulkan
+diff --git a/src/video_core/renderer_vulkan/vk_lemon_fg_present.h b/src/video_core/renderer_vulkan/vk_lemon_fg_present.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..603c0c513cb44bdb667481a0127362423041833b
+--- /dev/null
++++ b/src/video_core/renderer_vulkan/vk_lemon_fg_present.h
+@@ -0,0 +1,56 @@
++// Lemon FG presentation compute bridge, based on our Peanuts Native Lemon FG port.
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++
++#include <array>
++#include <cstdint>
++#include "video_core/renderer_vulkan/vk_platform.h"
++#include "video_core/renderer_vulkan/vk_lemon_fg.h"
++
++namespace Vulkan {
++class Instance;
++class Scheduler;
++struct Frame;
++
++// One independent Lemon chain per Android output surface. The caller serializes
++// calls on its presentation thread, and owns swapchain acquisition/pacing.
++class LemonFrameGenerator {
++public:
++    LemonFrameGenerator(const Instance& instance, Scheduler& scheduler);
++    ~LemonFrameGenerator();
++    LemonFrameGenerator(const LemonFrameGenerator&) = delete;
++    LemonFrameGenerator& operator=(const LemonFrameGenerator&) = delete;
++
++    bool Ensure(u32 width, u32 height, vk::Format source_format);
++    bool Generate(Frame* previous, Frame* current, unsigned count,
++                  bool previous_already_copied);
++    vk::Image Output(unsigned index) const;
++    vk::Semaphore ComputeReady() const { return compute_ready; }
++    void ResetHistory();
++    bool Supported() const { return supported; }
++
++private:
++    struct OutputBuffer {
++        vk::Image image{};
++        vk::DeviceMemory memory{};
++        vk::ImageView view{};
++    };
++    bool Create(u32 width, u32 height, vk::Format source_format);
++    void Destroy();
++    void CopyInput(vk::CommandBuffer cb, const Frame* source, u64 serial);
++
++    const Instance& instance;
++    Scheduler& scheduler;
++    lemon_fg_context context{};
++    lemon_fg* chain{};
++    bool supported{};
++    u32 width{}, height{};
++    vk::Format source_format{vk::Format::eUndefined};
++    vk::CommandPool command_pool{};
++    vk::CommandBuffer compute_cmdbuf{};
++    vk::Fence compute_done{};
++    vk::Semaphore compute_ready{};
++    std::array<OutputBuffer, 3> outputs{};
++    u64 serial{};
++};
++} // namespace Vulkan
+diff --git a/src/video_core/renderer_vulkan/vk_present_window.cpp b/src/video_core/renderer_vulkan/vk_present_window.cpp
+index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8de6c818d 100644
+--- a/src/video_core/renderer_vulkan/vk_present_window.cpp
++++ b/src/video_core/renderer_vulkan/vk_present_window.cpp
+@@ -4,6 +4,10 @@
+ 
+ #include "common/hitch_tracker.h"
+ #include "common/microprofile.h"
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <thread>
+ #include "common/settings.h"
+ #include "common/thread.h"
+ #include "common/trace_markers.h"
+@@ -124,8 +128,17 @@ PresentWindow::PresentWindow(Frontend::EmuWindow& emu_window_, const Instance& i
+           (Common::TraceMarkers::Experiments() & Common::TraceMarkers::LegacyPresentMode) != 0},
+       last_render_surface{emu_window.GetWindowInfo().render_surface}, copy_meter{instance} {
+ #ifdef ANDROID
++    // FG is an opt-in post-present effect. Unsupported hardware falls back to
++    // the exact stock presenter without modifying the emulation framerate.
++    if (Settings::values.lemon_fg_mode.GetValue() !=
++            Settings::LemonFrameGenerationMode::Off && blit_supported) {
++        lemon_fg = std::make_unique<LemonFrameGenerator>(instance, scheduler);
++        if (!lemon_fg->Supported()) lemon_fg.reset();
++        if (lemon_fg) use_present_thread = true;
++    }
++
+     draws_into_swapchain =
+-        use_present_thread &&
++        use_present_thread && !lemon_fg &&
+         (Common::TraceMarkers::Experiments4() & Common::TraceMarkers::LegacyPresentCopy) == 0;
+ #endif
+     UpdateDisplay();
+@@ -138,7 +151,6 @@ PresentWindow::PresentWindow(Frontend::EmuWindow& emu_window_, const Instance& i
+ 
+     const u32 num_images = swapchain.GetImageCount();
+     const vk::Device device = instance.GetDevice();
+-
+     const vk::CommandPoolCreateInfo pool_info = {
+         .flags = vk::CommandPoolCreateFlagBits::eResetCommandBuffer |
+                  vk::CommandPoolCreateFlagBits::eTransient,
+@@ -149,7 +161,11 @@ PresentWindow::PresentWindow(Frontend::EmuWindow& emu_window_, const Instance& i
+     const vk::CommandBufferAllocateInfo alloc_info = {
+         .commandPool = command_pool,
+         .level = vk::CommandBufferLevel::ePrimary,
+-        .commandBufferCount = num_images,
++        .commandBufferCount = num_images
++#ifdef ANDROID
++                              + (lemon_fg ? 3u : 0u)
++#endif
++        ,
+     };
+     const std::vector command_buffers = device.allocateCommandBuffers(alloc_info);
+ 
+@@ -162,6 +178,14 @@ PresentWindow::PresentWindow(Frontend::EmuWindow& emu_window_, const Instance& i
+         free_queue.push(&frame);
+     }
+ 
++#ifdef ANDROID
++    if (lemon_fg) {
++        for (u32 i = 0; i < 3; ++i) {
++            lemon_copy_cmds[i] = command_buffers[num_images + i];
++            lemon_copy_done[i] = device.createFence({.flags = vk::FenceCreateFlagBits::eSignaled});
++        }
++    }
++#endif
+     if (instance.HasDebuggingToolAttached()) {
+         for (u32 i = 0; i < num_images; ++i) {
+             SetObjectName(device, swap_chain[i].cmdbuf, "Swapchain Command Buffer {}", i);
+@@ -185,6 +209,13 @@ PresentWindow::~PresentWindow() {
+     }
+     free_cv.notify_all();
+     scheduler.Finish();
++    if (!draws_into_swapchain && present_thread.joinable()) {
++        present_thread.request_stop();
++        frame_cv.notify_all();
++        recreate_surface_cv.notify_all();
++        present_thread.join();
++    }
++    instance.GetDevice().waitIdle();
+     const vk::Device device = instance.GetDevice();
+     if (draws_into_swapchain) {
+         // It may be after an image, or wait for a surface that does not come any more
+@@ -203,6 +234,12 @@ PresentWindow::~PresentWindow() {
+         instance.GetInstance().destroySurfaceKHR(next_surface);
+         next_surface = vk::SurfaceKHR{};
+     }
++#ifdef ANDROID
++    lemon_fg.reset();
++    for (auto& fence : lemon_copy_done) {
++        if (fence) instance.GetDevice().destroyFence(fence);
++    }
++#endif
+     device.destroyRenderPass(present_renderpass);
+     device.destroyRenderPass(present_renderpass_uncleared);
+     device.destroyRenderPass(direct_renderpass);
+@@ -468,6 +505,7 @@ Frame* PresentWindow::GetRenderFrame() {
+     }
+ 
+     device.resetFences(frame->present_done);
++    frame->fg_render_ready_consumed = false;
+     return frame;
+ }
+ 
+@@ -612,6 +650,7 @@ void PresentWindow::Present(Frame* frame, u64 vblank) {
+                 return;
+             }
+         }
++        shown->queued_at = std::chrono::steady_clock::now();
+         present_queue.push(shown);
+         if (draws_into_swapchain) {
+             images_drawn_into--;
+@@ -635,6 +674,21 @@ void PresentWindow::WaitPresent() {
+         frame_cv.wait(lock, [this] { return present_queue.empty() && !is_showing; });
+         return;
+     }
++#ifdef ANDROID
++    if (lemon_fg) {
++        // A one-frame delay is required for optical-flow interpolation.
++        // Flush it on explicit WaitPresent, including screenshots/surface changes.
++        std::unique_lock lock{queue_mutex};
++        flush_lemon_pending = true;
++        frame_cv.notify_all();
++        frame_cv.wait(lock, [this] {
++            return present_queue.empty() && !lemon_pending.load();
++        });
++        lock.unlock();
++        std::scoped_lock swapchain_lock{swapchain_mutex};
++        return;
++    }
++#endif
+ 
+     // Wait for the present queue to be empty
+     {
+@@ -650,6 +704,128 @@ void PresentWindow::WaitPresent() {
+ 
+ void PresentWindow::PresentThread(std::stop_token token) {
+     Common::SetCurrentThreadName("VulkanPresent");
++#ifdef ANDROID
++    if (lemon_fg) {
++        using Clock = std::chrono::steady_clock;
++        Frame* held = nullptr;
++        Clock::time_point last_arrival{};
++        constexpr auto timeout = std::chrono::milliseconds(120);
++        const auto mode = Settings::values.lemon_fg_mode.GetValue();
++
++        while (!token.stop_requested()) {
++            std::unique_lock lock{queue_mutex};
++            const auto ready = [this] {
++                return !present_queue.empty() || flush_lemon_pending;
++            };
++            if (held) {
++                frame_cv.wait_for(lock, timeout, ready);
++            } else {
++                Common::CondvarWait(frame_cv, lock, token, ready);
++            }
++            if (token.stop_requested()) break;
++
++            Frame* next = nullptr;
++            if (!present_queue.empty()) {
++                next = present_queue.front();
++                present_queue.pop();
++                lemon_pending = true;
++                frame_cv.notify_all();
++            }
++            const bool flush = flush_lemon_pending || next == nullptr;
++            if (!next) flush_lemon_pending = false;
++            const auto arrived = next ? next->queued_at : Clock::now();
++            // Preserve the upstream lock ordering with WaitPresent().
++            std::exchange(lock, std::unique_lock{swapchain_mutex});
++
++            if (!held) {
++                if (next) {
++                    held = next;
++                    last_arrival = arrived;
++                    lemon_pending = true;
++                }
++                frame_cv.notify_all();
++                continue;
++            }
++            if (flush && !next) {
++                CopyToSwapchain(held, {}, 0, {}, token);
++                {
++                    std::scoped_lock free_lock{free_mutex};
++                    free_queue.push(held);
++                    free_cv.notify_one();
++                }
++                held = nullptr;
++                lemon_pending = false;
++                lemon_source_interval = 0;
++                lemon_fg->ResetHistory();
++                frame_cv.notify_all();
++                continue;
++            }
++            if (!next) continue;
++
++            const double delta = std::chrono::duration<double>(arrived - last_arrival).count();
++            last_arrival = arrived;
++            if (delta > 0.004 && delta < 0.120) {
++                lemon_source_interval = lemon_source_interval > 0.0
++                    ? lemon_source_interval * 0.75 + delta * 0.25 : delta;
++            }
++            const double period = lemon_source_interval > 0.0 ? lemon_source_interval : 1.0 / 30.0;
++            unsigned generations = 0;
++            switch (mode) {
++            case Settings::LemonFrameGenerationMode::Static2x: generations = 1; break;
++            case Settings::LemonFrameGenerationMode::Static3x: generations = 2; break;
++            case Settings::LemonFrameGenerationMode::Static4x: generations = 3; break;
++            case Settings::LemonFrameGenerationMode::Adaptive60:
++            case Settings::LemonFrameGenerationMode::Adaptive90:
++            case Settings::LemonFrameGenerationMode::Adaptive120: {
++                const unsigned target = mode == Settings::LemonFrameGenerationMode::Adaptive60 ? 60 :
++                    mode == Settings::LemonFrameGenerationMode::Adaptive90 ? 90 : 120;
++                generations = static_cast<unsigned>(std::clamp(
++                    static_cast<int>(std::lround(target * period)) - 1, 0, 3));
++                break;
++            }
++            default: break;
++            }
++
++            // Require equal source sizes; a resize invalidates motion history.
++            const bool can_interpolate = generations && held->width == next->width &&
++                held->height == next->height && lemon_fg->Ensure(
++                    held->width, held->height, swapchain.GetSurfaceFormat().format);
++            const bool generated = can_interpolate && lemon_fg->Generate(
++                held, next, generations, held->fg_render_ready_consumed);
++            // The original is always displayed before the synthetic frames
++            // constructed from it and the succeeding source frame.
++            CopyToSwapchain(held, {}, 0, generated ? lemon_fg->ComputeReady() : vk::Semaphore{},
++                            token);
++            if (generated) {
++                const auto start = Clock::now();
++                const auto spacing = std::chrono::duration<double>(period / (generations + 1));
++                for (unsigned i = 0; i < generations; ++i) {
++                    std::this_thread::sleep_until(start +
++                        std::chrono::duration_cast<Clock::duration>(spacing * (i + 1)));
++                    CopyToSwapchain(held, lemon_fg->Output(i), i, {}, token);
++                }
++            }
++            {
++                std::scoped_lock free_lock{free_mutex};
++                free_queue.push(held);
++                free_cv.notify_one();
++            }
++            held = next;
++            lemon_pending = true;
++            frame_cv.notify_all();
++        }
++        // The pending frame belongs to this presentation queue. Don't leave it
++        // on a free list after a stop unless the renderer is shutting down.
++        if (held) {
++            std::scoped_lock free_lock{free_mutex};
++            free_queue.push(held);
++            free_cv.notify_one();
++            lemon_pending = false;
++        }
++        frame_cv.notify_all();
++        return;
++    }
++#endif
+     while (!token.stop_requested()) {
+         std::unique_lock lock{queue_mutex};
+ 
+@@ -669,7 +845,7 @@ void PresentWindow::PresentThread(std::stop_token token) {
+         // lock in WaitPresent is guaranteed to occur after here.
+         std::exchange(lock, std::unique_lock{swapchain_mutex});
+ 
+-        CopyToSwapchain(frame);
++        CopyToSwapchain(frame, {}, 0, {}, token);
+ 
+         // Free the frame for reuse
+         std::scoped_lock fl{free_mutex};
+@@ -904,13 +1080,38 @@ void PresentWindow::NotifySurfaceChanged() {
+ #endif
+ }
+ 
+-void PresentWindow::CopyToSwapchain(Frame* frame) {
++void PresentWindow::CopyToSwapchain(Frame* frame, vk::Image generated,
++                                    u32 generation_index, vk::Semaphore compute_ready,
++                                    std::stop_token present_stop_token) {
+     CITRA_TRACE_SCOPE("Vulkan::CopyToSwapchain");
++    const bool generated_frame = static_cast<bool>(generated);
++    vk::Image source = generated_frame ? generated : frame->image;
++    vk::ImageLayout source_layout = generated_frame ? vk::ImageLayout::eGeneral
++                                                    : vk::ImageLayout::eTransferSrcOptimal;
++    vk::CommandBuffer cmdbuf = frame->cmdbuf;
++    vk::Fence submit_fence = frame->present_done;
++#ifdef ANDROID
++    if (generated_frame) {
++        if (generation_index >= lemon_copy_cmds.size()) return;
++        cmdbuf = lemon_copy_cmds[generation_index];
++        submit_fence = lemon_copy_done[generation_index];
++        const vk::Device device = instance.GetDevice();
++        // This output buffer and command buffer are reused between source pairs.
++        device.waitForFences(submit_fence, VK_TRUE, std::numeric_limits<u64>::max());
++    }
++#else
++    if (generated_frame) return;
++#endif
++
+     const auto recreate_swapchain = [&]([[maybe_unused]] bool new_surface = true) {
+ #ifdef ANDROID
+         if (new_surface) {
+             std::unique_lock lock{recreate_surface_mutex};
+-            recreate_surface_cv.wait(lock, [this]() { return surface != next_surface; });
++            if (!recreate_surface_cv.wait(lock, present_stop_token, [this] {
++                    return surface != next_surface;
++                })) {
++                return false;
++            }
+             surface = next_surface;
+         }
+ #endif
+@@ -918,6 +1119,7 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
+         graphics_queue.waitIdle();
+         swapchain.Create(frame->width, frame->height, surface, low_refresh_rate);
+         UpdateDisplay();
++        return true;
+     };
+ 
+     const bool legacy_mode =
+@@ -948,7 +1150,9 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
+         pacer.BeginImageWait(std::chrono::steady_clock::now());
+     }
+     while (!swapchain.AcquireNextImage()) {
+-        recreate_swapchain();
++        if (!recreate_swapchain()) {
++            return;
++        }
+     }
+     if (is_main_window) {
+         pacer.EndImageWait(std::chrono::steady_clock::now());
+@@ -959,7 +1163,7 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
+     const vk::CommandBufferBeginInfo begin_info = {
+         .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit,
+     };
+-    const vk::CommandBuffer cmdbuf = frame->cmdbuf;
++    cmdbuf.reset({});
+     cmdbuf.begin(begin_info);
+ 
+     copy_meter.Begin(cmdbuf);
+@@ -982,13 +1186,14 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
+             },
+         },
+         vk::ImageMemoryBarrier{
+-            .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
++            .srcAccessMask = generated_frame ? vk::AccessFlagBits::eShaderWrite
++                                             : vk::AccessFlagBits::eColorAttachmentWrite,
+             .dstAccessMask = vk::AccessFlagBits::eTransferRead,
+-            .oldLayout = vk::ImageLayout::eTransferSrcOptimal,
+-            .newLayout = vk::ImageLayout::eTransferSrcOptimal,
++            .oldLayout = source_layout,
++            .newLayout = source_layout,
+             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+             .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+-            .image = frame->image,
++            .image = source,
+             .subresourceRange{
+                 .aspectMask = vk::ImageAspectFlagBits::eColor,
+                 .baseMipLevel = 0,
+@@ -1015,18 +1220,18 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
+         },
+     };
+ 
+-    cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
++    cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                            vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
+                            {}, {}, pre_barriers);
+ 
+     if (blit_supported) {
+-        cmdbuf.blitImage(frame->image, vk::ImageLayout::eTransferSrcOptimal, swapchain_image,
++        cmdbuf.blitImage(source, source_layout, swapchain_image,
+                          vk::ImageLayout::eTransferDstOptimal,
+                          MakeImageBlit(frame->width, frame->height, extent.width, extent.height),
+                          Settings::values.filter_mode.GetValue() ? vk::Filter::eLinear
+                                                                  : vk::Filter::eNearest);
+     } else {
+-        cmdbuf.copyImage(frame->image, vk::ImageLayout::eTransferSrcOptimal, swapchain_image,
++        cmdbuf.copyImage(source, source_layout, swapchain_image,
+                          vk::ImageLayout::eTransferDstOptimal,
+                          MakeImageCopy(frame->width, frame->height, extent.width, extent.height));
+     }
+@@ -1038,17 +1243,24 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
+ 
+     cmdbuf.end();
+ 
+-    static constexpr std::array<vk::PipelineStageFlags, 2> wait_stage_masks = {
+-        vk::PipelineStageFlagBits::eColorAttachmentOutput,
+-        vk::PipelineStageFlagBits::eAllGraphics,
+-    };
+-
+     const vk::Semaphore present_ready = swapchain.GetPresentReadySemaphore();
+     const vk::Semaphore image_acquired = swapchain.GetImageAcquiredSemaphore();
+-    const std::array wait_semaphores = {image_acquired, frame->render_ready};
++    std::array<vk::Semaphore, 3> wait_semaphores{};
++    std::array<vk::PipelineStageFlags, 3> wait_stage_masks{};
++    u32 wait_count = 0;
++    wait_semaphores[wait_count] = image_acquired;
++    wait_stage_masks[wait_count++] = vk::PipelineStageFlagBits::eTransfer;
++    if (!generated_frame && !frame->fg_render_ready_consumed) {
++        wait_semaphores[wait_count] = frame->render_ready;
++        wait_stage_masks[wait_count++] = vk::PipelineStageFlagBits::eTransfer;
++    }
++    if (compute_ready) {
++        wait_semaphores[wait_count] = compute_ready;
++        wait_stage_masks[wait_count++] = vk::PipelineStageFlagBits::eTransfer;
++    }
+ 
+     vk::SubmitInfo submit_info = {
+-        .waitSemaphoreCount = static_cast<u32>(wait_semaphores.size()),
++        .waitSemaphoreCount = wait_count,
+         .pWaitSemaphores = wait_semaphores.data(),
+         .pWaitDstStageMask = wait_stage_masks.data(),
+         .commandBufferCount = 1u,
+@@ -1068,25 +1280,32 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
+         std::unique_lock surface_lock{recreate_surface_mutex, std::defer_lock};
+         std::lock(submit_lock, surface_lock);
+ 
++        if (generated_frame) {
++            instance.GetDevice().resetFences(submit_fence);
++        }
+         try {
+-            graphics_queue.submit(submit_info, frame->present_done);
++            graphics_queue.submit(submit_info, submit_fence);
+         } catch (vk::DeviceLostError& err) {
+             LOG_CRITICAL(Render_Vulkan, "Device lost during present submit: {}", err.what());
+             UNREACHABLE();
+         }
+ 
+-        Common::Hitches::NotePresentQueued(frame->present_id, frame->game_frame, frame->submitted,
+-                                           frame->desired_time);
+-        if (is_main_window) {
+-            pacer.NoteQueued(frame->present_id, std::chrono::steady_clock::now());
++        if (!generated_frame) {
++            Common::Hitches::NotePresentQueued(frame->present_id, frame->game_frame,
++                                               frame->submitted, frame->desired_time);
++            if (is_main_window) {
++                pacer.NoteQueued(frame->present_id, std::chrono::steady_clock::now());
++            }
+         }
++        const u32 present_id = generated_frame ? 0 : frame->present_id;
++        const u64 desired_time = generated_frame || UsesLemonFrameGeneration() ? 0 : frame->desired_time;
+         if (own_queue) {
+             submit_lock.unlock();
+             // Another window may be presenting on that queue
+             std::scoped_lock present_lock{scheduler.present_mutex};
+-            swapchain.Present(frame->present_id, frame->desired_time);
++            swapchain.Present(present_id, desired_time);
+         } else {
+-            swapchain.Present(frame->present_id, frame->desired_time);
++            swapchain.Present(present_id, desired_time);
+         }
+     }
+ 
+diff --git a/src/video_core/renderer_vulkan/vk_present_window.h b/src/video_core/renderer_vulkan/vk_present_window.h
+index 7b3ed43ed3168fae51518945d2ad61a222556d0e..e07d3374e71de68c6f03395f3b671882f202e04d 100644
+--- a/src/video_core/renderer_vulkan/vk_present_window.h
++++ b/src/video_core/renderer_vulkan/vk_present_window.h
+@@ -5,6 +5,7 @@
+ #include <array>
+ #include <atomic>
+ #include <chrono>
++#include <memory>
+ #include <condition_variable>
+ #include <mutex>
+ #include <queue>
+@@ -12,6 +13,9 @@
+ #include "video_core/frame_pacer.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+ #include "video_core/renderer_vulkan/vk_swapchain.h"
++#ifdef ANDROID
++#include "video_core/renderer_vulkan/vk_lemon_fg_present.h"
++#endif
+ 
+ VK_DEFINE_HANDLE(VmaAllocation)
+ 
+@@ -68,6 +72,8 @@ struct Frame {
+     Frame* bound{};
+     /// The images it was made to be like, see PresentWindow::image_generation
+     u32 generation{};
++    bool fg_render_ready_consumed{};
++    std::chrono::steady_clock::time_point queued_at{};
+ };
+ 
+ class PresentWindow final {
+@@ -159,10 +165,19 @@ public:
+         return swapchain.GetSurfaceFormat().format;
+     }
+ 
++    bool UsesLemonFrameGeneration() const {
++#ifdef ANDROID
++        return static_cast<bool>(lemon_fg);
++#else
++        return false;
++#endif
++    }
++
+ private:
+     void PresentThread(std::stop_token token);
+ 
+-    void CopyToSwapchain(Frame* frame);
++    void CopyToSwapchain(Frame* frame, vk::Image generated = {}, u32 generation_index = 0,
++                         vk::Semaphore compute_ready = {}, std::stop_token present_stop_token = {});
+ 
+     // With frames that are images of the swapchain:
+     void DirectPresentThread(std::stop_token token);
+@@ -235,6 +250,14 @@ private:
+     u32 next_present_id{};
+     /// State of the LegacyPresentMode experiment the swapchain was made for
+     bool legacy_present_mode{};
++#ifdef ANDROID
++    std::unique_ptr<LemonFrameGenerator> lemon_fg;
++    std::array<vk::CommandBuffer, 3> lemon_copy_cmds{};
++    std::array<vk::Fence, 3> lemon_copy_done{};
++    std::atomic<bool> lemon_pending{false};
++    bool flush_lemon_pending{};
++    double lemon_source_interval{};
++#endif
+     void* last_render_surface{};
+     GpuSpanMeter copy_meter;
+ 
+diff --git a/src/video_core/renderer_vulkan/vk_swapchain.cpp b/src/video_core/renderer_vulkan/vk_swapchain.cpp
+index 024cd37f2333acbde93af4b61d8d4fc9b46f30cf..439d94d5fa7de6b1e350c6c72165c58d7229e2f3 100644
+--- a/src/video_core/renderer_vulkan/vk_swapchain.cpp
++++ b/src/video_core/renderer_vulkan/vk_swapchain.cpp
+@@ -308,6 +308,12 @@ void Swapchain::SetPresentMode() {
+     };
+ 
+     present_mode = vk::PresentModeKHR::eFifo;
++#ifdef ANDROID
++    // Frame generation must present every intermediate frame in order.
++    // Mailbox may discard generated images, and immediate tears on Android.
++    if (Settings::values.lemon_fg_mode.GetValue() !=
++        Settings::LemonFrameGenerationMode::Off) return;
++#endif
+     const bool has_immediate = find_mode(vk::PresentModeKHR::eImmediate);
+     const bool has_mailbox = find_mode(vk::PresentModeKHR::eMailbox);
+     if (!has_immediate && !has_mailbox) {
