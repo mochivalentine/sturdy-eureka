@@ -31,7 +31,7 @@ jobs:
           sudo apt-get install -y ninja-build pkg-config python3 zip unzip
           sdkmanager --install \
             'platform-tools' \
-            'platforms;android-37' \
+            'platforms;android-37.0' \
             'build-tools;35.0.0' \
             'ndk;27.3.13750724' \
             'cmake;3.30.3'
