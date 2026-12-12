@@ -2752,11 +2752,11 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
          if (new_surface) {
              std::unique_lock lock{recreate_surface_mutex};
 -            recreate_surface_cv.wait(lock, [this]() { return surface != next_surface; });
-+            if (!recreate_surface_cv.wait(lock, present_stop_token, [this] {
-+                    return surface != next_surface;
-+                })) {
-+                return false;
++            while (surface == next_surface && !present_stop_token.stop_requested()) {
++                recreate_surface_cv.wait_for(lock, std::chrono::milliseconds(50));
 +            }
++            if (surface == next_surface)
++                return false;
              surface = next_surface;
          }
  #endif
