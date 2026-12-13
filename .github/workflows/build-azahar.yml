@@ -208,6 +208,42 @@ jobs:
             --stacktrace \
             2>&1 | tee -a "$GITHUB_WORKSPACE/build.log"
 
+      - name: Fix and verify NDK 27 compatibility
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          import re
+
+          path = Path("rf/src/video_core/renderer_vulkan/vk_present_window.cpp")
+          text = path.read_text()
+
+          pattern = r'if\s*\(\s*!recreate_surface_cv\.wait\s*\(\s*lock\s*,\s*present_stop_token\s*,\s*\[this\]\s*\{\s*return surface != next_surface;\s*\}\s*\)\s*\)\s*\{\s*return false;\s*\}'
+
+          replacement = """while (surface == next_surface && !present_stop_token.stop_requested()) {
+                          recreate_surface_cv.wait_for(lock, std::chrono::milliseconds(50));
+                      }
+                      if (surface == next_surface)
+                          return false;"""
+
+          text, count = re.subn(pattern, replacement, text)
+
+          if re.search(r'recreate_surface_cv\.wait\s*\(\s*lock\s*,\s*present_stop_token', text):
+              raise SystemExit("ERROR: Unsupported wait call still present.")
+
+          if "recreate_surface_cv.wait_for(lock, std::chrono::milliseconds(50))" not in text:
+              raise SystemExit("ERROR: Compatibility fix missing.")
+
+          path.write_text(text)
+          print(f"Replaced {count} incompatible calls.")
+          print("NDK 27 compatibility verified.")
+          PYTHON
+
+          grep -n -A 5 -B 3 'recreate_surface_cv.wait_for' \
+            rf/src/video_core/renderer_vulkan/vk_present_window.cpp
+
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
