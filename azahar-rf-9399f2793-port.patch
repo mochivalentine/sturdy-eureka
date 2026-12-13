@@ -2461,13 +2461,14 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
  #include "common/settings.h"
  #include "common/thread.h"
  #include "common/trace_markers.h"
-@@ -124,8 +128,17 @@ PresentWindow::PresentWindow(Frontend::EmuWindow& emu_window_, const Instance& i
+@@ -124,8 +128,18 @@ PresentWindow::PresentWindow(Frontend::EmuWindow& emu_window_, const Instance& i
            (Common::TraceMarkers::Experiments() & Common::TraceMarkers::LegacyPresentMode) != 0},
        last_render_surface{emu_window.GetWindowInfo().render_surface}, copy_meter{instance} {
  #ifdef ANDROID
 +    // FG is an opt-in post-present effect. Unsupported hardware falls back to
 +    // the exact stock presenter without modifying the emulation framerate.
-+    if (Settings::values.lemon_fg_mode.GetValue() !=
++    // The Thor secondary display is 60 Hz; do not spend optical-flow GPU time there.
++    if (is_main_window && Settings::values.lemon_fg_mode.GetValue() !=
 +            Settings::LemonFrameGenerationMode::Off && blit_supported) {
 +        lemon_fg = std::make_unique<LemonFrameGenerator>(instance, scheduler);
 +        if (!lemon_fg->Supported()) lemon_fg.reset();
@@ -2480,7 +2481,7 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
          (Common::TraceMarkers::Experiments4() & Common::TraceMarkers::LegacyPresentCopy) == 0;
  #endif
      UpdateDisplay();
-@@ -138,7 +151,6 @@ PresentWindow::PresentWindow(Frontend::EmuWindow& emu_window_, const Instance& i
+@@ -138,7 +152,6 @@ PresentWindow::PresentWindow(Frontend::EmuWindow& emu_window_, const Instance& i
  
      const u32 num_images = swapchain.GetImageCount();
      const vk::Device device = instance.GetDevice();
@@ -2488,7 +2489,7 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
      const vk::CommandPoolCreateInfo pool_info = {
          .flags = vk::CommandPoolCreateFlagBits::eResetCommandBuffer |
                   vk::CommandPoolCreateFlagBits::eTransient,
-@@ -149,7 +161,11 @@ PresentWindow::PresentWindow(Frontend::EmuWindow& emu_window_, const Instance& i
+@@ -149,7 +162,11 @@ PresentWindow::PresentWindow(Frontend::EmuWindow& emu_window_, const Instance& i
      const vk::CommandBufferAllocateInfo alloc_info = {
          .commandPool = command_pool,
          .level = vk::CommandBufferLevel::ePrimary,
@@ -2501,7 +2502,7 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
      };
      const std::vector command_buffers = device.allocateCommandBuffers(alloc_info);
  
-@@ -162,6 +178,14 @@ PresentWindow::PresentWindow(Frontend::EmuWindow& emu_window_, const Instance& i
+@@ -162,6 +179,14 @@ PresentWindow::PresentWindow(Frontend::EmuWindow& emu_window_, const Instance& i
          free_queue.push(&frame);
      }
  
@@ -2516,7 +2517,7 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
      if (instance.HasDebuggingToolAttached()) {
          for (u32 i = 0; i < num_images; ++i) {
              SetObjectName(device, swap_chain[i].cmdbuf, "Swapchain Command Buffer {}", i);
-@@ -185,6 +209,13 @@ PresentWindow::~PresentWindow() {
+@@ -185,6 +210,13 @@ PresentWindow::~PresentWindow() {
      }
      free_cv.notify_all();
      scheduler.Finish();
@@ -2530,7 +2531,7 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
      const vk::Device device = instance.GetDevice();
      if (draws_into_swapchain) {
          // It may be after an image, or wait for a surface that does not come any more
-@@ -203,6 +234,12 @@ PresentWindow::~PresentWindow() {
+@@ -203,6 +235,12 @@ PresentWindow::~PresentWindow() {
          instance.GetInstance().destroySurfaceKHR(next_surface);
          next_surface = vk::SurfaceKHR{};
      }
@@ -2543,7 +2544,7 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
      device.destroyRenderPass(present_renderpass);
      device.destroyRenderPass(present_renderpass_uncleared);
      device.destroyRenderPass(direct_renderpass);
-@@ -468,6 +505,7 @@ Frame* PresentWindow::GetRenderFrame() {
+@@ -468,6 +506,7 @@ Frame* PresentWindow::GetRenderFrame() {
      }
  
      device.resetFences(frame->present_done);
@@ -2551,7 +2552,7 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
      return frame;
  }
  
-@@ -612,6 +650,7 @@ void PresentWindow::Present(Frame* frame, u64 vblank) {
+@@ -612,6 +651,7 @@ void PresentWindow::Present(Frame* frame, u64 vblank) {
                  return;
              }
          }
@@ -2559,7 +2560,7 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
          present_queue.push(shown);
          if (draws_into_swapchain) {
              images_drawn_into--;
-@@ -635,6 +674,21 @@ void PresentWindow::WaitPresent() {
+@@ -635,6 +675,21 @@ void PresentWindow::WaitPresent() {
          frame_cv.wait(lock, [this] { return present_queue.empty() && !is_showing; });
          return;
      }
@@ -2581,7 +2582,7 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
  
      // Wait for the present queue to be empty
      {
-@@ -650,6 +704,128 @@ void PresentWindow::WaitPresent() {
+@@ -650,6 +705,138 @@ void PresentWindow::WaitPresent() {
  
  void PresentWindow::PresentThread(std::stop_token token) {
      Common::SetCurrentThreadName("VulkanPresent");
@@ -2671,6 +2672,8 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
 +            const bool can_interpolate = generations && held->width == next->width &&
 +                held->height == next->height && lemon_fg->Ensure(
 +                    held->width, held->height, swapchain.GetSurfaceFormat().format);
++            // Anchor pacing before GPU submission, not after the real present.
++            const auto start = Clock::now();
 +            const bool generated = can_interpolate && lemon_fg->Generate(
 +                held, next, generations, held->fg_render_ready_consumed);
 +            // The original is always displayed before the synthetic frames
@@ -2678,11 +2681,19 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
 +            CopyToSwapchain(held, {}, 0, generated ? lemon_fg->ComputeReady() : vk::Semaphore{},
 +                            token);
 +            if (generated) {
-+                const auto start = Clock::now();
 +                const auto spacing = std::chrono::duration<double>(period / (generations + 1));
++                const auto end = start + std::chrono::duration_cast<Clock::duration>(
++                    std::chrono::duration<double>(period));
 +                for (unsigned i = 0; i < generations; ++i) {
-+                    std::this_thread::sleep_until(start +
-+                        std::chrono::duration_cast<Clock::duration>(spacing * (i + 1)));
++                    if (token.stop_requested()) break;
++                    const auto due = start +
++                        std::chrono::duration_cast<Clock::duration>(spacing * (i + 1));
++                    const auto expires = std::min(end, due +
++                        std::chrono::duration_cast<Clock::duration>(spacing));
++                    // Never prolong an already missed source-frame interval.
++                    if (Clock::now() >= expires) continue;
++                    std::this_thread::sleep_until(due);
++                    if (Clock::now() >= expires || token.stop_requested()) continue;
 +                    CopyToSwapchain(held, lemon_fg->Output(i), i, {}, token);
 +                }
 +            }
@@ -2710,7 +2721,7 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
      while (!token.stop_requested()) {
          std::unique_lock lock{queue_mutex};
  
-@@ -669,7 +845,7 @@ void PresentWindow::PresentThread(std::stop_token token) {
+@@ -669,7 +856,7 @@ void PresentWindow::PresentThread(std::stop_token token) {
          // lock in WaitPresent is guaranteed to occur after here.
          std::exchange(lock, std::unique_lock{swapchain_mutex});
  
@@ -2719,7 +2730,7 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
  
          // Free the frame for reuse
          std::scoped_lock fl{free_mutex};
-@@ -904,13 +1080,38 @@ void PresentWindow::NotifySurfaceChanged() {
+@@ -904,13 +1091,38 @@ void PresentWindow::NotifySurfaceChanged() {
  #endif
  }
  
@@ -2760,7 +2771,7 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
              surface = next_surface;
          }
  #endif
-@@ -918,6 +1119,7 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
+@@ -918,6 +1130,7 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
          graphics_queue.waitIdle();
          swapchain.Create(frame->width, frame->height, surface, low_refresh_rate);
          UpdateDisplay();
@@ -2768,7 +2779,7 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
      };
  
      const bool legacy_mode =
-@@ -948,7 +1150,9 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
+@@ -948,7 +1161,9 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
          pacer.BeginImageWait(std::chrono::steady_clock::now());
      }
      while (!swapchain.AcquireNextImage()) {
@@ -2779,7 +2790,7 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
      }
      if (is_main_window) {
          pacer.EndImageWait(std::chrono::steady_clock::now());
-@@ -959,7 +1163,7 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
+@@ -959,7 +1174,7 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
      const vk::CommandBufferBeginInfo begin_info = {
          .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit,
      };
@@ -2788,7 +2799,7 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
      cmdbuf.begin(begin_info);
  
      copy_meter.Begin(cmdbuf);
-@@ -982,13 +1186,14 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
+@@ -982,13 +1197,14 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
              },
          },
          vk::ImageMemoryBarrier{
@@ -2807,7 +2818,7 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
              .subresourceRange{
                  .aspectMask = vk::ImageAspectFlagBits::eColor,
                  .baseMipLevel = 0,
-@@ -1015,18 +1220,18 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
+@@ -1015,18 +1231,18 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
          },
      };
  
@@ -2829,7 +2840,7 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
                           vk::ImageLayout::eTransferDstOptimal,
                           MakeImageCopy(frame->width, frame->height, extent.width, extent.height));
      }
-@@ -1038,17 +1243,24 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
+@@ -1038,17 +1254,24 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
  
      cmdbuf.end();
  
@@ -2861,7 +2872,7 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
          .pWaitSemaphores = wait_semaphores.data(),
          .pWaitDstStageMask = wait_stage_masks.data(),
          .commandBufferCount = 1u,
-@@ -1068,25 +1280,32 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
+@@ -1068,25 +1291,32 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
          std::unique_lock surface_lock{recreate_surface_mutex, std::defer_lock};
          std::lock(submit_lock, surface_lock);
  
