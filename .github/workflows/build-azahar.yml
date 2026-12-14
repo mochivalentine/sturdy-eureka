@@ -117,11 +117,17 @@ jobs:
       - name: Fetch RF submodules
         working-directory: rf
         run: git submodule update --init --recursive --jobs 4
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
       - name: Install build dependencies
+        shell: bash
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y ninja-build glslc pkg-config python3
-          sdkmanager 'platform-tools' 'platforms;android-37' 'ndk;27.3.13750724' 'cmake;3.30.3'
+          command -v sdkmanager
+          sdkmanager --version
+          sdkmanager --install 'platform-tools' 'platforms;android-37' 'ndk;27.3.13750724' 'cmake;3.30.3'
       - name: Restore persistent APK signing key
         shell: bash
         env:
