@@ -3026,22 +3026,3 @@ index 7b3ed43ed3168fae51518945d2ad61a222556d0e..e07d3374e71de68c6f03395f3b671882
      void* last_render_surface{};
      GpuSpanMeter copy_meter;
  
-diff --git a/src/video_core/renderer_vulkan/vk_swapchain.h b/src/video_core/renderer_vulkan/vk_swapchain.h
---- a/src/video_core/renderer_vulkan/vk_swapchain.h
-+++ b/src/video_core/renderer_vulkan/vk_swapchain.h
-@@ -28,6 +28,15 @@ public:
-     /// Acquires the next image in the swapchain.
-     bool AcquireNextImage();
-+    // Optional FG images must never wait for a display buffer.
-+    bool TryAcquireNextImage() {
-+        const auto image = Acquire(GetImageAcquiredSemaphore(), std::chrono::nanoseconds{0});
-+        if (!image) {
-+            return false;
-+        }
-+        image_index = *image;
-+        return true;
-+    }
-     /// Acquires an image, which is free to be drawn into once the semaphore is signalled, and says
-     /// which. Nothing if none came free in that time, or if the swapchain has to be made anew
-     /// (NeedsRecreation).
-     std::optional<u32> Acquire(vk::Semaphore semaphore, std::chrono::nanoseconds timeout);
