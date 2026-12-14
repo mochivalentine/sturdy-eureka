@@ -1,2 +1,2 @@
 # sturdy-eureka
-Azahar RF custom build eith LCD grid and frane generation.
+Azahar RF custom build with LCD grid and frame generation.
