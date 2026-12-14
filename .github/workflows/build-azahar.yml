@@ -26,6 +26,22 @@ jobs:
           else
             git apply --3way ../azahar-rf-9399f2793-port.patch
           fi
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          import re
+          path = Path("src/video_core/renderer_vulkan/vk_swapchain.h")
+          source = path.read_text()
+          if "TryAcquireNextImage" in source:
+              raise SystemExit("Unexpected existing TryAcquireNextImage")
+          pattern = r"(?m)^[ \t]*bool[ \t]+AcquireNextImage[ \t]*\([ \t]*\)[ \t]*;[^\S\n]*$"
+          matches = list(re.finditer(pattern, source))
+          if len(matches) != 1:
+              raise SystemExit("Expected exactly one AcquireNextImage declaration; actual header:\n" + source)
+          method = '    // Optional FG images must never wait for a display buffer.\n    bool TryAcquireNextImage() {\n        const auto image = Acquire(GetImageAcquiredSemaphore(), std::chrono::nanoseconds{0});\n        if (!image) {\n            return false;\n        }\n        image_index = *image;\n        return true;\n    }\n'
+          at = matches[0].end()
+          path.write_text(source[:at] + "\n" + method.rstrip("\n") + source[at:])
+          print("R2b: nonblocking swapchain helper inserted")
+          PYTHON
           git diff --check
           git diff --cached --check
       - name: Check Google Maven and configure Android plugin resolution
