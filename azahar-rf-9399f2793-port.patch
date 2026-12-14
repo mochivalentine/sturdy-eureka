@@ -1562,15 +1562,7 @@ index f22cfdda3e9e4b27d51d5aebe60dd96f732e9627..81f63808e8e00177e5da0f0da9edb2db
      const auto present_set = present_heap.Commit();
      for (u32 index = 0; index < screen_infos.size(); index++) {
          // (A screen that is averaged for being shown smaller is read through the filter whatever
-@@ -614,6 +616,7 @@ void RendererVulkan::RenderToWindow(PresentWindow& window, const Layout::Framebu
-     // Nor with a post-processing shader, which is written for the size the screens are shown at.
-     // (The swapchain is made anew at the next image where it asks for another size.)
-     const bool native =
-+        !window.UsesLemonFrameGeneration() &&
-         Settings::values.screen_upscaling.GetValue() == Settings::ScreenUpscaling::Filter &&
-         !Settings::values.use_integer_scaling.GetValue() &&
-         layout.render_3d_mode == Settings::StereoRenderOption::Off &&
-@@ -632,8 +635,9 @@ void RendererVulkan::RenderToWindow(PresentWindow& window, const Layout::Framebu
+@@ -632,8 +634,9 @@ void RendererVulkan::RenderToWindow(PresentWindow& window, const Layout::Framebu
      }
      window.SetNativeScale(native_scale);
  #endif
@@ -1582,7 +1574,7 @@ index f22cfdda3e9e4b27d51d5aebe60dd96f732e9627..81f63808e8e00177e5da0f0da9edb2db
          const bool direct = window.DrawsIntoSwapchain();
          Frame* frame = window.GetRenderFrame();
  
-@@ -742,6 +746,8 @@ void RendererVulkan::CompileShaders() {
+@@ -742,6 +745,8 @@ void RendererVulkan::CompileShaders() {
                                                vk::ShaderStageFlagBits::eFragment, device, preamble);
      present_shaders[AREA_PIPELINE] = Compile(HostShaders::VULKAN_PRESENT_AREA_FRAG,
                                               vk::ShaderStageFlagBits::eFragment, device, preamble);
@@ -1591,7 +1583,7 @@ index f22cfdda3e9e4b27d51d5aebe60dd96f732e9627..81f63808e8e00177e5da0f0da9edb2db
  
      cursor_vertex_shader =
          Compile(HostShaders::VULKAN_CURSOR_VERT, vk::ShaderStageFlagBits::eVertex, device);
-@@ -1191,6 +1197,9 @@ u32 RendererVulkan::PipelineFor(Settings::StereoRenderOption render_3d) const {
+@@ -1191,6 +1196,9 @@ u32 RendererVulkan::PipelineFor(Settings::StereoRenderOption render_3d) const {
          return 2;
      default:
          // (As with OpenGL: also for the two pictures of the side by side modes)
@@ -1601,7 +1593,7 @@ index f22cfdda3e9e4b27d51d5aebe60dd96f732e9627..81f63808e8e00177e5da0f0da9edb2db
          return present_pipelines[CUSTOM_PIPELINE] ? CUSTOM_PIPELINE : 0;
      }
  }
-@@ -1348,6 +1357,8 @@ void RendererVulkan::DrawSingleScreen(u32 screen_id, float x, float y, float w,
+@@ -1348,6 +1356,8 @@ void RendererVulkan::DrawSingleScreen(u32 screen_id, float x, float y, float w,
                                        Layout::DisplayOrientation orientation) {
      const ScreenInfo& screen_info = screen_infos[screen_id];
      const auto& texcoords = screen_info.texcoords;
@@ -1610,7 +1602,7 @@ index f22cfdda3e9e4b27d51d5aebe60dd96f732e9627..81f63808e8e00177e5da0f0da9edb2db
      const bool upright = orientation == Layout::DisplayOrientation::Portrait ||
                           orientation == Layout::DisplayOrientation::PortraitFlipped;
  
-@@ -1382,6 +1393,17 @@ void RendererVulkan::DrawSingleScreen(u32 screen_id, float x, float y, float w,
+@@ -1382,6 +1392,17 @@ void RendererVulkan::DrawSingleScreen(u32 screen_id, float x, float y, float w,
  
      draw_info.output_rows = h * output_scale;
      draw_info.output_columns = w * output_scale;
@@ -2088,10 +2080,10 @@ index 0000000000000000000000000000000000000000..6d4e3486815a0f04754003117f9fcf88
 +#endif
 diff --git a/src/video_core/renderer_vulkan/vk_lemon_fg_present.cpp b/src/video_core/renderer_vulkan/vk_lemon_fg_present.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..26d4c4fb165d11369c0a2965f01160bcbe86fc95
+index 0000000000000000000000000000000000000000..479b41d9d4041ae01548355c567ef5517ec3b5a8
 --- /dev/null
 +++ b/src/video_core/renderer_vulkan/vk_lemon_fg_present.cpp
-@@ -0,0 +1,292 @@
+@@ -0,0 +1,300 @@
 +// Vulkan compute bridge for our Peanuts Native Lemon FG chain.
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
@@ -2170,15 +2162,17 @@ index 0000000000000000000000000000000000000000..26d4c4fb165d11369c0a2965f01160bc
 +        if (out.memory) device.freeMemory(out.memory);
 +        out = {};
 +    }
-+    if (compute_ready) device.destroySemaphore(compute_ready);
++    if (input_ready) device.destroySemaphore(input_ready);
 +    if (compute_done) device.destroyFence(compute_done);
 +    if (command_pool) device.destroyCommandPool(command_pool);
 +    command_pool = nullptr;
++    input_cmdbuf = nullptr;
 +    compute_cmdbuf = nullptr;
 +    compute_done = nullptr;
-+    compute_ready = nullptr;
++    input_ready = nullptr;
 +    width = height = 0;
 +    serial = 0;
++    history_valid = false;
 +}
 +
 +bool LemonFrameGenerator::Create(u32 w, u32 h, vk::Format format) {
@@ -2205,11 +2199,13 @@ index 0000000000000000000000000000000000000000..26d4c4fb165d11369c0a2965f01160bc
 +        const vk::CommandBufferAllocateInfo alloc{
 +            .commandPool = command_pool,
 +            .level = vk::CommandBufferLevel::ePrimary,
-+            .commandBufferCount = 1,
++            .commandBufferCount = 2,
 +        };
-+        compute_cmdbuf = device.allocateCommandBuffers(alloc)[0];
++        const auto commands = device.allocateCommandBuffers(alloc);
++        input_cmdbuf = commands[0];
++        compute_cmdbuf = commands[1];
 +        compute_done = device.createFence({.flags = vk::FenceCreateFlagBits::eSignaled});
-+        compute_ready = device.createSemaphore({});
++        input_ready = device.createSemaphore({});
 +        const vk::PhysicalDeviceMemoryProperties props =
 +            instance.GetPhysicalDevice().getMemoryProperties();
 +        for (auto& out : outputs) {
@@ -2274,18 +2270,10 @@ index 0000000000000000000000000000000000000000..26d4c4fb165d11369c0a2965f01160bc
 +}
 +
 +void LemonFrameGenerator::ResetHistory() {
-+    // A gap in rendering invalidates motion history. Recreation guarantees that
-+    // the next pair will rebuild all pyramids and motion fields from scratch.
-+    if (!chain) return;
-+    std::scoped_lock submit_lock{scheduler.submit_mutex};
-+    instance.GetGraphicsQueue().waitIdle();
-+    const u32 w = width, h = height;
-+    const auto format = source_format;
-+    Destroy();
-+    if (!Create(w, h, format)) {
-+        Destroy();
-+        supported = false;
-+    }
++    // Skip serials to invalidate cached flow/pyramids without draining the GPU.
++    // A fresh source pair after the gap will upload both source images.
++    serial += 2;
++    history_valid = false;
 +}
 +
 +void LemonFrameGenerator::CopyInput(vk::CommandBuffer cb, const Frame* frame, u64 number) {
@@ -2304,42 +2292,45 @@ index 0000000000000000000000000000000000000000..26d4c4fb165d11369c0a2965f01160bc
 +                 vk::ImageLayout::eGeneral, region, vk::Filter::eNearest);
 +}
 +
-+bool LemonFrameGenerator::Generate(Frame* previous, Frame* current, unsigned count,
-+                                    bool previous_already_copied) {
-+    if (!chain || !count || count > kOutputs) return false;
-+    const auto device = instance.GetDevice();
-+    if (device.waitForFences(compute_done, VK_TRUE, std::numeric_limits<u64>::max()) !=
-+        vk::Result::eSuccess) return false;
-+    device.resetFences(compute_done);
-+    compute_cmdbuf.reset({});
-+    compute_cmdbuf.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
++bool LemonFrameGenerator::Ready() const {
++    return compute_done &&
++           instance.GetDevice().getFenceStatus(compute_done) == vk::Result::eSuccess;
++}
 +
++bool LemonFrameGenerator::Prepare(Frame* previous, Frame* current, unsigned count,
++                                  bool previous_ready_consumed) {
++    // FG is optional: never wait for the previous optical-flow dispatch.
++    if (!chain || !count || count > kOutputs || !Ready()) return false;
++    input_cmdbuf.reset({});
++    input_cmdbuf.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
 +    std::array<VkImage, kOutputs> images{};
 +    for (unsigned i = 0; i < kOutputs; ++i) {
 +        images[i] = static_cast<VkImage>(outputs[i].image);
 +    }
-+    lemon_fg_begin(chain, static_cast<VkCommandBuffer>(compute_cmdbuf), images.data(), kOutputs);
-+    // Internal alternating source slots were sampled during the previous
-+    // generation. Synchronize that sampling before writing the next source.
++    lemon_fg_begin(chain, static_cast<VkCommandBuffer>(input_cmdbuf), images.data(), kOutputs);
 +    const vk::MemoryBarrier source_reuse{
 +        .srcAccessMask = vk::AccessFlagBits::eShaderRead,
 +        .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
 +    };
-+    compute_cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
-+                                   vk::PipelineStageFlagBits::eTransfer, {}, source_reuse, {}, {});
-+    // Previously presented generated outputs were read by transfer. Those reads
-+    // must finish before Lemon overwrites its storage output images.
++    input_cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
++                                 vk::PipelineStageFlagBits::eTransfer, {}, source_reuse, {}, {});
++    // The render semaphore may already have been consumed by an older chain.
++    // In that case the source still needs copying after a resize/history reset.
++    if (!previous_ready_consumed || !history_valid) {
++        CopyInput(input_cmdbuf, previous, serial++);
++    }
++    const u64 this_serial = serial++;
++    CopyInput(input_cmdbuf, current, this_serial);
++    input_cmdbuf.end();
++
++    compute_cmdbuf.reset({});
++    compute_cmdbuf.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
 +    const vk::MemoryBarrier reuse{
 +        .srcAccessMask = vk::AccessFlagBits::eTransferRead,
 +        .dstAccessMask = vk::AccessFlagBits::eShaderWrite,
 +    };
 +    compute_cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
 +                                   vk::PipelineStageFlagBits::eComputeShader, {}, reuse, {}, {});
-+    if (!previous_already_copied) {
-+        CopyInput(compute_cmdbuf, previous, serial++);
-+    }
-+    const u64 this_serial = serial++;
-+    CopyInput(compute_cmdbuf, current, this_serial);
 +    lemon_fg_shared(chain, static_cast<VkCommandBuffer>(compute_cmdbuf), this_serial);
 +    for (unsigned i = 0; i < count; ++i) {
 +        lemon_fg_generate(chain, static_cast<VkCommandBuffer>(compute_cmdbuf),
@@ -2354,7 +2345,7 @@ index 0000000000000000000000000000000000000000..26d4c4fb165d11369c0a2965f01160bc
 +    compute_cmdbuf.end();
 +    std::array<vk::Semaphore, 2> semaphores{};
 +    unsigned waits = 0;
-+    if (!previous_already_copied) semaphores[waits++] = previous->render_ready;
++    if (!previous_ready_consumed) semaphores[waits++] = previous->render_ready;
 +    semaphores[waits++] = current->render_ready;
 +    const std::array<vk::PipelineStageFlags, 2> wait_stages{
 +        vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer};
@@ -2363,20 +2354,29 @@ index 0000000000000000000000000000000000000000..26d4c4fb165d11369c0a2965f01160bc
 +        .pWaitSemaphores = semaphores.data(),
 +        .pWaitDstStageMask = wait_stages.data(),
 +        .commandBufferCount = 1,
-+        .pCommandBuffers = &compute_cmdbuf,
++        .pCommandBuffers = &input_cmdbuf,
 +        .signalSemaphoreCount = 1,
-+        .pSignalSemaphores = &compute_ready,
++        .pSignalSemaphores = &input_ready,
 +    };
 +    std::scoped_lock submit_lock{scheduler.submit_mutex};
-+    try {
-+        instance.GetGraphicsQueue().submit(submit, compute_done);
-+    } catch (const vk::SystemError& error) {
-+        LOG_WARNING(Render_Vulkan, "Lemon FG compute submission failed: {}", error.what());
-+        return false;
-+    }
++    // The real frame waits only on this small transfer, not on optical flow.
++    instance.GetGraphicsQueue().submit(submit, {});
 +    previous->fg_render_ready_consumed = true;
 +    current->fg_render_ready_consumed = true;
++    history_valid = true;
 +    return true;
++}
++
++void LemonFrameGenerator::SubmitGeneration() {
++    // Called only after the real frame has been submitted. The compute command
++    // reads Lemon-owned copies, so the old real frame may now be recycled.
++    const vk::SubmitInfo submit{
++        .commandBufferCount = 1,
++        .pCommandBuffers = &compute_cmdbuf,
++    };
++    std::scoped_lock submit_lock{scheduler.submit_mutex};
++    instance.GetDevice().resetFences(compute_done);
++    instance.GetGraphicsQueue().submit(submit, compute_done);
 +}
 +
 +vk::Image LemonFrameGenerator::Output(unsigned index) const {
@@ -2386,10 +2386,10 @@ index 0000000000000000000000000000000000000000..26d4c4fb165d11369c0a2965f01160bc
 +} // namespace Vulkan
 diff --git a/src/video_core/renderer_vulkan/vk_lemon_fg_present.h b/src/video_core/renderer_vulkan/vk_lemon_fg_present.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..603c0c513cb44bdb667481a0127362423041833b
+index 0000000000000000000000000000000000000000..0257db0b7dc07b4c9adc753d68210a5be023141a
 --- /dev/null
 +++ b/src/video_core/renderer_vulkan/vk_lemon_fg_present.h
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,60 @@
 +// Lemon FG presentation compute bridge, based on our Peanuts Native Lemon FG port.
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
@@ -2414,10 +2414,12 @@ index 0000000000000000000000000000000000000000..603c0c513cb44bdb667481a012736242
 +    LemonFrameGenerator& operator=(const LemonFrameGenerator&) = delete;
 +
 +    bool Ensure(u32 width, u32 height, vk::Format source_format);
-+    bool Generate(Frame* previous, Frame* current, unsigned count,
-+                  bool previous_already_copied);
++    bool Prepare(Frame* previous, Frame* current, unsigned count,
++                 bool previous_ready_consumed);
++    void SubmitGeneration();
++    bool Ready() const;
 +    vk::Image Output(unsigned index) const;
-+    vk::Semaphore ComputeReady() const { return compute_ready; }
++    vk::Semaphore InputReady() const { return input_ready; }
 +    void ResetHistory();
 +    bool Supported() const { return supported; }
 +
@@ -2439,11 +2441,13 @@ index 0000000000000000000000000000000000000000..603c0c513cb44bdb667481a012736242
 +    u32 width{}, height{};
 +    vk::Format source_format{vk::Format::eUndefined};
 +    vk::CommandPool command_pool{};
++    vk::CommandBuffer input_cmdbuf{};
 +    vk::CommandBuffer compute_cmdbuf{};
 +    vk::Fence compute_done{};
-+    vk::Semaphore compute_ready{};
++    vk::Semaphore input_ready{};
 +    std::array<OutputBuffer, 3> outputs{};
 +    u64 serial{};
++    bool history_valid{};
 +};
 +} // namespace Vulkan
 diff --git a/src/video_core/renderer_vulkan/vk_present_window.cpp b/src/video_core/renderer_vulkan/vk_present_window.cpp
@@ -2467,8 +2471,8 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
  #ifdef ANDROID
 +    // FG is an opt-in post-present effect. Unsupported hardware falls back to
 +    // the exact stock presenter without modifying the emulation framerate.
-+    // The Thor secondary display is 60 Hz; do not spend optical-flow GPU time there.
-+    if (is_main_window && Settings::values.lemon_fg_mode.GetValue() !=
++    // Each physical display owns an independent Lemon chain.
++    if (Settings::values.lemon_fg_mode.GetValue() !=
 +            Settings::LemonFrameGenerationMode::Off && blit_supported) {
 +        lemon_fg = std::make_unique<LemonFrameGenerator>(instance, scheduler);
 +        if (!lemon_fg->Supported()) lemon_fg.reset();
@@ -2552,15 +2556,26 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
      return frame;
  }
  
-@@ -612,6 +651,7 @@ void PresentWindow::Present(Frame* frame, u64 vblank) {
+@@ -540,6 +579,6 @@ void PresentWindow::UpdateDisplay() {
+     const bool timed = instance.IsDisplayTimingSupported();
+     // A time for each image only works out when every image is shown, in order
+-    const bool paced = timed && swapchain.IsFifo();
++    const bool paced = timed && swapchain.IsFifo() && !UsesLemonFrameGeneration();
+     pacer.SetDisplay(swapchain.GetRefreshPeriod(), paced);
+     can_pace = paced;
+     Common::Hitches::SetDisplayTiming(timed, swapchain.GetRefreshPeriod(),
+@@ -612,6 +651,10 @@ void PresentWindow::Present(Frame* frame, u64 vblank) {
                  return;
              }
          }
 +        shown->queued_at = std::chrono::steady_clock::now();
          present_queue.push(shown);
++#ifdef ANDROID
++        if (lemon_fg) lemon_backlog.store(true, std::memory_order_relaxed);
++#endif
          if (draws_into_swapchain) {
              images_drawn_into--;
-@@ -635,6 +675,21 @@ void PresentWindow::WaitPresent() {
+@@ -635,6 +678,21 @@ void PresentWindow::WaitPresent() {
          frame_cv.wait(lock, [this] { return present_queue.empty() && !is_showing; });
          return;
      }
@@ -2571,9 +2586,9 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
 +        std::unique_lock lock{queue_mutex};
 +        flush_lemon_pending = true;
 +        frame_cv.notify_all();
-+        frame_cv.wait(lock, [this] {
-+            return present_queue.empty() && !lemon_pending.load();
-+        });
++        while (!present_queue.empty() || lemon_pending.load()) {
++            frame_cv.wait_for(lock, std::chrono::milliseconds(10));
++        }
 +        lock.unlock();
 +        std::scoped_lock swapchain_lock{swapchain_mutex};
 +        return;
@@ -2582,7 +2597,7 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
  
      // Wait for the present queue to be empty
      {
-@@ -650,6 +705,138 @@ void PresentWindow::WaitPresent() {
+@@ -650,6 +708,159 @@ void PresentWindow::WaitPresent() {
  
  void PresentWindow::PresentThread(std::stop_token token) {
      Common::SetCurrentThreadName("VulkanPresent");
@@ -2591,7 +2606,10 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
 +        using Clock = std::chrono::steady_clock;
 +        Frame* held = nullptr;
 +        Clock::time_point last_arrival{};
-+        constexpr auto timeout = std::chrono::milliseconds(120);
++        // Do not hold a final real frame for 120 ms during cinematic/menu gaps.
++        constexpr auto timeout = std::chrono::milliseconds(50);
++        LOG_INFO(Render_Vulkan, "Lemon FG Pacing R2: {} display, real-first presentation",
++                 is_main_window ? "primary" : "secondary");
 +        const auto mode = Settings::values.lemon_fg_mode.GetValue();
 +
 +        while (!token.stop_requested()) {
@@ -2610,6 +2628,7 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
 +            if (!present_queue.empty()) {
 +                next = present_queue.front();
 +                present_queue.pop();
++                lemon_backlog.store(!present_queue.empty(), std::memory_order_relaxed);
 +                lemon_pending = true;
 +                frame_cv.notify_all();
 +            }
@@ -2668,32 +2687,49 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
 +            default: break;
 +            }
 +
-+            // Require equal source sizes; a resize invalidates motion history.
-+            const bool can_interpolate = generations && held->width == next->width &&
-+                held->height == next->height && lemon_fg->Ensure(
-+                    held->width, held->height, swapchain.GetSurfaceFormat().format);
-+            // Anchor pacing before GPU submission, not after the real present.
++            // The known display refresh is an upper bound, even in static mode.
++            // Never create an impossible 180/240 Hz FIFO workload on a 120 Hz panel.
++            const double measured_refresh =
++                std::chrono::duration<double>(swapchain.GetRefreshPeriod()).count();
++            // Thor fallback when VK_GOOGLE_display_timing is unavailable.
++            const double refresh = measured_refresh > 0.0 ? measured_refresh :
++                (is_main_window ? 1.0 / 120.0 : 1.0 / 60.0);
++            if (refresh > 0.0) {
++                const unsigned capacity = static_cast<unsigned>(std::clamp(
++                    static_cast<int>(std::lround(period / refresh)) - 1, 0, 3));
++                generations = std::min(generations, capacity);
++            }
 +            const auto start = Clock::now();
-+            const bool generated = can_interpolate && lemon_fg->Generate(
++            const bool can_interpolate = generations && !flush &&
++                !lemon_backlog.load(std::memory_order_relaxed) &&
++                held->width == next->width && held->height == next->height &&
++                lemon_fg->Ensure(held->width, held->height, swapchain.GetSurfaceFormat().format);
++            const bool prepared = can_interpolate && lemon_fg->Prepare(
 +                held, next, generations, held->fg_render_ready_consumed);
-+            // The original is always displayed before the synthetic frames
-+            // constructed from it and the succeeding source frame.
-+            CopyToSwapchain(held, {}, 0, generated ? lemon_fg->ComputeReady() : vk::Semaphore{},
-+                            token);
-+            if (generated) {
++            // Submit the real image after source transfers but BEFORE the optical-flow dispatch.
++            CopyToSwapchain(held, {}, 0, prepared ? lemon_fg->InputReady() : vk::Semaphore{}, token);
++            if (!prepared) lemon_fg->ResetHistory();
++            if (prepared) {
++                lemon_fg->SubmitGeneration();
 +                const auto spacing = std::chrono::duration<double>(period / (generations + 1));
 +                const auto end = start + std::chrono::duration_cast<Clock::duration>(
 +                    std::chrono::duration<double>(period));
 +                for (unsigned i = 0; i < generations; ++i) {
-+                    if (token.stop_requested()) break;
++                    if (token.stop_requested() || lemon_backlog.load(std::memory_order_relaxed)) break;
 +                    const auto due = start +
 +                        std::chrono::duration_cast<Clock::duration>(spacing * (i + 1));
 +                    const auto expires = std::min(end, due +
 +                        std::chrono::duration_cast<Clock::duration>(spacing));
-+                    // Never prolong an already missed source-frame interval.
 +                    if (Clock::now() >= expires) continue;
-+                    std::this_thread::sleep_until(due);
-+                    if (Clock::now() >= expires || token.stop_requested()) continue;
++                    // Check the queue periodically rather than sleeping through a new real frame.
++                    while (Clock::now() < due && !token.stop_requested() &&
++                           !lemon_backlog.load(std::memory_order_relaxed)) {
++                        std::this_thread::sleep_until(std::min(due, Clock::now() +
++                            std::chrono::milliseconds(1)));
++                    }
++                    if (token.stop_requested() || lemon_backlog.load(std::memory_order_relaxed)) break;
++                    // Never wait on the compute fence just to show an optional synthetic image.
++                    if (Clock::now() >= expires || !lemon_fg->Ready()) continue;
 +                    CopyToSwapchain(held, lemon_fg->Output(i), i, {}, token);
 +                }
 +            }
@@ -2721,7 +2757,7 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
      while (!token.stop_requested()) {
          std::unique_lock lock{queue_mutex};
  
-@@ -669,7 +856,7 @@ void PresentWindow::PresentThread(std::stop_token token) {
+@@ -669,7 +880,7 @@ void PresentWindow::PresentThread(std::stop_token token) {
          // lock in WaitPresent is guaranteed to occur after here.
          std::exchange(lock, std::unique_lock{swapchain_mutex});
  
@@ -2730,13 +2766,13 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
  
          // Free the frame for reuse
          std::scoped_lock fl{free_mutex};
-@@ -904,13 +1091,38 @@ void PresentWindow::NotifySurfaceChanged() {
+@@ -904,13 +1115,38 @@ void PresentWindow::NotifySurfaceChanged() {
  #endif
  }
  
 -void PresentWindow::CopyToSwapchain(Frame* frame) {
 +void PresentWindow::CopyToSwapchain(Frame* frame, vk::Image generated,
-+                                    u32 generation_index, vk::Semaphore compute_ready,
++                                    u32 generation_index, vk::Semaphore input_ready,
 +                                    std::stop_token present_stop_token) {
      CITRA_TRACE_SCOPE("Vulkan::CopyToSwapchain");
 +    const bool generated_frame = static_cast<bool>(generated);
@@ -2752,7 +2788,7 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
 +        submit_fence = lemon_copy_done[generation_index];
 +        const vk::Device device = instance.GetDevice();
 +        // This output buffer and command buffer are reused between source pairs.
-+        device.waitForFences(submit_fence, VK_TRUE, std::numeric_limits<u64>::max());
++        if (device.getFenceStatus(submit_fence) != vk::Result::eSuccess) return;
 +    }
 +#else
 +    if (generated_frame) return;
@@ -2771,26 +2807,36 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
              surface = next_surface;
          }
  #endif
-@@ -918,6 +1130,7 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
+@@ -918,6 +1154,10 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
          graphics_queue.waitIdle();
          swapchain.Create(frame->width, frame->height, surface, low_refresh_rate);
          UpdateDisplay();
 +        return true;
      };
  
++    if (generated_frame && (swapchain.NeedsRecreation() || swapchain.IsOutputOutdated() ||
++        legacy_present_mode != ((Common::TraceMarkers::Experiments() &
++                                 Common::TraceMarkers::LegacyPresentMode) != 0))) return;
      const bool legacy_mode =
-@@ -948,7 +1161,9 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
-         pacer.BeginImageWait(std::chrono::steady_clock::now());
-     }
-     while (!swapchain.AcquireNextImage()) {
+@@ -947,9 +1187,9 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
+-    if (is_main_window) {
+-        pacer.BeginImageWait(std::chrono::steady_clock::now());
+-    }
+-    while (!swapchain.AcquireNextImage()) {
 -        recreate_swapchain();
-+        if (!recreate_swapchain()) {
-+            return;
+-    }
+-    if (is_main_window) {
+-        pacer.EndImageWait(std::chrono::steady_clock::now());
++    if (generated_frame) {
++        if (!swapchain.TryAcquireNextImage()) return;
++    } else {
++        if (is_main_window) pacer.BeginImageWait(std::chrono::steady_clock::now());
++        while (!swapchain.AcquireNextImage()) {
++            if (!recreate_swapchain()) return;
 +        }
++        if (is_main_window) pacer.EndImageWait(std::chrono::steady_clock::now());
      }
-     if (is_main_window) {
-         pacer.EndImageWait(std::chrono::steady_clock::now());
-@@ -959,7 +1174,7 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
+@@ -959,7 +1199,7 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
      const vk::CommandBufferBeginInfo begin_info = {
          .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit,
      };
@@ -2799,7 +2845,7 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
      cmdbuf.begin(begin_info);
  
      copy_meter.Begin(cmdbuf);
-@@ -982,13 +1197,14 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
+@@ -982,13 +1222,14 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
              },
          },
          vk::ImageMemoryBarrier{
@@ -2818,7 +2864,7 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
              .subresourceRange{
                  .aspectMask = vk::ImageAspectFlagBits::eColor,
                  .baseMipLevel = 0,
-@@ -1015,18 +1231,18 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
+@@ -1015,18 +1256,18 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
          },
      };
  
@@ -2840,7 +2886,7 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
                           vk::ImageLayout::eTransferDstOptimal,
                           MakeImageCopy(frame->width, frame->height, extent.width, extent.height));
      }
-@@ -1038,17 +1254,24 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
+@@ -1038,17 +1279,24 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
  
      cmdbuf.end();
  
@@ -2861,8 +2907,8 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
 +        wait_semaphores[wait_count] = frame->render_ready;
 +        wait_stage_masks[wait_count++] = vk::PipelineStageFlagBits::eTransfer;
 +    }
-+    if (compute_ready) {
-+        wait_semaphores[wait_count] = compute_ready;
++    if (input_ready) {
++        wait_semaphores[wait_count] = input_ready;
 +        wait_stage_masks[wait_count++] = vk::PipelineStageFlagBits::eTransfer;
 +    }
  
@@ -2872,7 +2918,7 @@ index d220a6be9de68038cfdcf75d1eb09022462177e8..4409d50213f906ad468f30160c0b52e8
          .pWaitSemaphores = wait_semaphores.data(),
          .pWaitDstStageMask = wait_stage_masks.data(),
          .commandBufferCount = 1u,
-@@ -1068,25 +1291,32 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
+@@ -1068,25 +1316,32 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
          std::unique_lock surface_lock{recreate_surface_mutex, std::defer_lock};
          std::lock(submit_lock, surface_lock);
  
@@ -2960,11 +3006,11 @@ index 7b3ed43ed3168fae51518945d2ad61a222556d0e..e07d3374e71de68c6f03395f3b671882
  
 -    void CopyToSwapchain(Frame* frame);
 +    void CopyToSwapchain(Frame* frame, vk::Image generated = {}, u32 generation_index = 0,
-+                         vk::Semaphore compute_ready = {}, std::stop_token present_stop_token = {});
++                         vk::Semaphore input_ready = {}, std::stop_token present_stop_token = {});
  
      // With frames that are images of the swapchain:
      void DirectPresentThread(std::stop_token token);
-@@ -235,6 +250,14 @@ private:
+@@ -235,6 +250,15 @@ private:
      u32 next_present_id{};
      /// State of the LegacyPresentMode experiment the swapchain was made for
      bool legacy_present_mode{};
@@ -2973,26 +3019,27 @@ index 7b3ed43ed3168fae51518945d2ad61a222556d0e..e07d3374e71de68c6f03395f3b671882
 +    std::array<vk::CommandBuffer, 3> lemon_copy_cmds{};
 +    std::array<vk::Fence, 3> lemon_copy_done{};
 +    std::atomic<bool> lemon_pending{false};
++    std::atomic<bool> lemon_backlog{false};
 +    bool flush_lemon_pending{};
 +    double lemon_source_interval{};
 +#endif
      void* last_render_surface{};
      GpuSpanMeter copy_meter;
  
-diff --git a/src/video_core/renderer_vulkan/vk_swapchain.cpp b/src/video_core/renderer_vulkan/vk_swapchain.cpp
-index 024cd37f2333acbde93af4b61d8d4fc9b46f30cf..439d94d5fa7de6b1e350c6c72165c58d7229e2f3 100644
---- a/src/video_core/renderer_vulkan/vk_swapchain.cpp
-+++ b/src/video_core/renderer_vulkan/vk_swapchain.cpp
-@@ -308,6 +308,12 @@ void Swapchain::SetPresentMode() {
-     };
- 
-     present_mode = vk::PresentModeKHR::eFifo;
-+#ifdef ANDROID
-+    // Frame generation must present every intermediate frame in order.
-+    // Mailbox may discard generated images, and immediate tears on Android.
-+    if (Settings::values.lemon_fg_mode.GetValue() !=
-+        Settings::LemonFrameGenerationMode::Off) return;
-+#endif
-     const bool has_immediate = find_mode(vk::PresentModeKHR::eImmediate);
-     const bool has_mailbox = find_mode(vk::PresentModeKHR::eMailbox);
-     if (!has_immediate && !has_mailbox) {
+diff --git a/src/video_core/renderer_vulkan/vk_swapchain.h b/src/video_core/renderer_vulkan/vk_swapchain.h
+--- a/src/video_core/renderer_vulkan/vk_swapchain.h
++++ b/src/video_core/renderer_vulkan/vk_swapchain.h
+@@ -29,4 +29,13 @@ public:
+     bool AcquireNextImage();
++    // Optional FG images must never wait for a display buffer.
++    bool TryAcquireNextImage() {
++        const auto image = Acquire(GetImageAcquiredSemaphore(), std::chrono::nanoseconds{0});
++        if (!image) {
++            return false;
++        }
++        image_index = *image;
++        return true;
++    }
+     /// Acquires an image, which is free to be drawn into once the semaphore is signalled, and says
+     /// which. Nothing if none came free in that time, or if the swapchain has to be made anew
+     /// (NeedsRecreation).
