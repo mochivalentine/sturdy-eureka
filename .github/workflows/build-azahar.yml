@@ -13,6 +13,24 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Restore persistent APK signing key
+        shell: bash
+        env:
+          AZAHAR_KEYSTORE_B64: ${{ secrets.AZAHAR_KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "$AZAHAR_KEYSTORE_B64" ]; then
+            echo "::error::Missing AZAHAR_KEYSTORE_B64 repository secret"
+            exit 1
+          fi
+          umask 077
+          mkdir -p "$HOME/.android" "$HOME/.config/.android"
+          printf '%s' "$AZAHAR_KEYSTORE_B64" | base64 --decode > "$HOME/.config/.android/debug.keystore"
+          cp "$HOME/.config/.android/debug.keystore" "$HOME/.android/debug.keystore"
+          keytool -list -keystore "$HOME/.config/.android/debug.keystore" -storepass android -alias androiddebugkey
+          # Listing only verifies the store password. A CSR also tests the private key password.
+          keytool -certreq -keystore "$HOME/.config/.android/debug.keystore" -storepass android -alias androiddebugkey -keypass android -file "$RUNNER_TEMP/azahar-signing-check.csr"
+          rm -f "$RUNNER_TEMP/azahar-signing-check.csr"
       - name: Clone and patch RF
         shell: bash
         run: |
@@ -119,30 +137,42 @@ jobs:
         run: git submodule update --init --recursive --jobs 4
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
-      - name: Install build dependencies
+      - name: Install and verify exact R1 build dependencies
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y ninja-build glslc pkg-config python3
+          : "${ANDROID_HOME:?Android SDK setup did not set ANDROID_HOME}"
           command -v sdkmanager
+          java -version
           sdkmanager --version
-          sdkmanager --install 'platform-tools' 'platforms;android-37' 'ndk;27.3.13750724' 'cmake;3.30.3'
-      - name: Restore persistent APK signing key
-        shell: bash
-        env:
-          AZAHAR_KEYSTORE_B64: ${{ secrets.AZAHAR_KEYSTORE_B64 }}
-        run: |
-          set -euo pipefail
-          if [ -z "$AZAHAR_KEYSTORE_B64" ]; then
-            echo "::error::Missing AZAHAR_KEYSTORE_B64 repository secret"
-            exit 1
+          # R1's actual SDK package list uses android-37.0, not android-37.
+          # Avoid contacting the package repository for components already installed.
+          missing=()
+          [[ -x "$ANDROID_HOME/platform-tools/adb" ]] || missing+=('platform-tools')
+          [[ -f "$ANDROID_HOME/platforms/android-37.0/android.jar" && -f "$ANDROID_HOME/platforms/android-37.0/core-for-system-modules.jar" ]] || missing+=('platforms;android-37.0')
+          [[ -x "$ANDROID_HOME/ndk/27.3.13750724/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++" ]] || missing+=('ndk;27.3.13750724')
+          [[ -x "$ANDROID_HOME/cmake/3.30.3/bin/cmake" && -x "$ANDROID_HOME/cmake/3.30.3/bin/ninja" ]] || missing+=('cmake;3.30.3')
+          [[ -x "$ANDROID_HOME/build-tools/35.0.0/apksigner" && -x "$ANDROID_HOME/build-tools/35.0.0/aapt2" && -f "$ANDROID_HOME/build-tools/35.0.0/core-lambda-stubs.jar" ]] || missing+=('build-tools;35.0.0')
+          if (( ${#missing[@]} )); then
+            printf 'Installing missing SDK packages: %s\n' "${missing[@]}"
+            sdkmanager --sdk_root="$ANDROID_HOME" --install "${missing[@]}"
           fi
-          umask 077
-          mkdir -p "$HOME/.android" "$HOME/.config/.android"
-          printf '%s' "$AZAHAR_KEYSTORE_B64" | base64 --decode > "$HOME/.config/.android/debug.keystore"
-          cp "$HOME/.config/.android/debug.keystore" "$HOME/.android/debug.keystore"
-          keytool -list -keystore "$HOME/.config/.android/debug.keystore" -storepass android -alias androiddebugkey
+          test -x "$ANDROID_HOME/platform-tools/adb"
+          test -s "$ANDROID_HOME/platforms/android-37.0/android.jar"
+          test -s "$ANDROID_HOME/platforms/android-37.0/core-for-system-modules.jar"
+          test -x "$ANDROID_HOME/ndk/27.3.13750724/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++"
+          test -x "$ANDROID_HOME/cmake/3.30.3/bin/cmake"
+          test -x "$ANDROID_HOME/cmake/3.30.3/bin/ninja"
+          test -x "$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          test -x "$ANDROID_HOME/build-tools/35.0.0/aapt2"
+          test -s "$ANDROID_HOME/build-tools/35.0.0/core-lambda-stubs.jar"
+          "$ANDROID_HOME/ndk/27.3.13750724/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++" --version
+          "$ANDROID_HOME/cmake/3.30.3/bin/cmake" --version
+          "$ANDROID_HOME/cmake/3.30.3/bin/ninja" --version
+          glslc --version
+          echo 'R1 SDK/NDK/CMake preflight passed'
       - name: Build ARM64 APK
         shell: bash
         run: |
@@ -152,20 +182,26 @@ jobs:
           printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
           # Avoid compiling x86_64 when the standard Azahar ABI declaration is present.
           sed -i 's/listOf("arm64-v8a", "x86_64")/listOf("arm64-v8a")/' app/build.gradle.kts
+          # Validate the actual app configuration and the signing task before native compilation.
+          ./gradlew :app:validateSigningVanillaRelease --console=plain --max-workers=2 --stacktrace 2>&1 | tee -a "$GITHUB_WORKSPACE/build.log"
           ./gradlew assembleVanillaRelease --console=plain --max-workers=2 --info --stacktrace 2>&1 | tee -a "$GITHUB_WORKSPACE/build.log"
       - name: Verify APK signing and integrity
         shell: bash
         run: |
           set -euo pipefail
-          signer=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)
-          test -n "$signer"
+          signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          test -x "$signer"
+          shopt -s nullglob
+          apks=(rf/src/android/app/build/outputs/apk/vanilla/release/*.apk)
+          (( ${#apks[@]} > 0 )) || { echo "::error::No vanilla release APK found"; exit 1; }
           key_sha=$(keytool -exportcert -keystore "$HOME/.config/.android/debug.keystore" -storepass android -alias androiddebugkey | sha256sum | cut -d ' ' -f 1)
-          for apk in rf/src/android/app/build/outputs/apk/vanilla/release/*.apk; do
+          for apk in "${apks[@]}"; do
             "$signer" verify --print-certs "$apk" | tee "$RUNNER_TEMP/azahar-signing.txt"
             grep -iF "$key_sha" "$RUNNER_TEMP/azahar-signing.txt" >/dev/null
             sha256sum "$apk"
           done
       - name: Upload APK
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: Azahar-RF-9399f2793-Pacing-R2-APK
