@@ -1,0 +1,348 @@
+diff --git a/src/android/app/src/main/java/org/citra/citra_emu/NativeLibrary.kt b/src/android/app/src/main/java/org/citra/citra_emu/NativeLibrary.kt
+index 299f71f..2661a55 100644
+--- a/src/android/app/src/main/java/org/citra/citra_emu/NativeLibrary.kt
++++ b/src/android/app/src/main/java/org/citra/citra_emu/NativeLibrary.kt
+@@ -182,6 +182,7 @@ object NativeLibrary {
+     // Second window
+     external fun secondarySurfaceChanged(secondary_surface: Surface)
+     external fun secondarySurfaceDestroyed()
++    external fun secondaryBorderGeometry(): Long
+ 
+     /**
+      * Tells the core whether the secondary surface is on a display that can be seen, as opposed
+diff --git a/src/android/app/src/main/java/org/citra/citra_emu/display/BottomScreenBorder.kt b/src/android/app/src/main/java/org/citra/citra_emu/display/BottomScreenBorder.kt
+new file mode 100644
+index 0000000..b189da3
+--- /dev/null
++++ b/src/android/app/src/main/java/org/citra/citra_emu/display/BottomScreenBorder.kt
+@@ -0,0 +1,140 @@
++// Copyright 2026 Azahar RF border contributors
++// Licensed under GPLv3 or any later version
++// Refer to the LICENSE.txt file included.
++
++package org.citra.citra_emu.display
++
++import android.content.Context
++import android.graphics.Bitmap
++import android.graphics.BitmapFactory
++import android.graphics.Canvas
++import android.graphics.Paint
++import android.graphics.Rect
++import android.net.Uri
++import android.util.AtomicFile
++import android.view.View
++import org.citra.citra_emu.NativeLibrary
++import java.io.File
++import java.io.IOException
++import kotlin.math.abs
++import kotlin.math.ceil
++
++object BottomScreenBorder {
++    private const val MAX_BYTES = 32L * 1024 * 1024
++    private const val MAX_PIXELS = 16L * 1024 * 1024
++
++    fun file(context: Context) = File(context.filesDir, "bottom-screen-border.png")
++
++    fun remove(context: Context) = AtomicFile(file(context)).delete()
++
++    fun importPng(context: Context, uri: Uri) {
++        val temp = File.createTempFile("border-import-", ".png", context.cacheDir)
++        try {
++            context.contentResolver.openInputStream(uri)?.use { input ->
++                temp.outputStream().use { output ->
++                    val buffer = ByteArray(65536)
++                    var total = 0L
++                    while (true) {
++                        val count = input.read(buffer)
++                        if (count < 0) break
++                        total += count
++                        if (total > MAX_BYTES) throw IOException("PNG exceeds 32 MiB")
++                        output.write(buffer, 0, count)
++                    }
++                }
++            } ?: throw IOException("Cannot open PNG")
++            val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
++            BitmapFactory.decodeFile(temp.absolutePath, options)
++            if (options.outMimeType != "image/png" || options.outWidth <= 0 ||
++                options.outHeight <= 0 || options.outWidth.toLong() * options.outHeight > MAX_PIXELS
++            ) {
++                throw IOException("Invalid PNG or image exceeds 16 megapixels")
++            }
++            val bitmap = decode(temp) ?: throw IOException("Cannot decode PNG")
++            bitmap.recycle()
++            val destination = AtomicFile(file(context))
++            val output = destination.startWrite()
++            try {
++                temp.inputStream().use { it.copyTo(output) }
++                destination.finishWrite(output)
++            } catch (e: Exception) {
++                destination.failWrite(output)
++                throw e
++            }
++        } finally {
++            temp.delete()
++        }
++    }
++
++    fun decode(file: File): Bitmap? {
++        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
++        BitmapFactory.decodeFile(file.absolutePath, bounds)
++        if (bounds.outWidth <= 0 || bounds.outHeight <= 0 ||
++            bounds.outWidth.toLong() * bounds.outHeight > MAX_PIXELS
++        ) return null
++        var sample = 1
++        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 2048) sample *= 2
++        return BitmapFactory.decodeFile(
++            file.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample }
++        )
++    }
++}
++
++/** Non-interactive Android layer; no rendering or touch changes inside the emulator. */
++class BottomScreenBorderView(context: Context) : View(context) {
++    private var bitmap: Bitmap? = null
++    private var geometry = 0L
++    private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
++    private val destination = Rect()
++
++    init {
++        isClickable = false
++        isFocusable = false
++        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
++    }
++
++    private val refresh = object : Runnable {
++        override fun run() {
++            val next = NativeLibrary.secondaryBorderGeometry()
++            if (next >= 0 && next != geometry) {
++                geometry = next
++                invalidate()
++            }
++            if (isAttachedToWindow && bitmap != null) postDelayed(this, 200L)
++        }
++    }
++
++    override fun onAttachedToWindow() {
++        super.onAttachedToWindow()
++        bitmap = runCatching { BottomScreenBorder.decode(BottomScreenBorder.file(context)) }.getOrNull()
++        if (bitmap != null) post(refresh)
++    }
++
++    override fun onDetachedFromWindow() {
++        removeCallbacks(refresh)
++        bitmap = null
++        geometry = 0
++        super.onDetachedFromWindow()
++    }
++
++    override fun onDraw(canvas: Canvas) {
++        super.onDraw(canvas)
++        val image = bitmap ?: return
++        val nativeHeight = geometry ushr 32
++        if (nativeHeight == 0L || width <= 0 || height <= 0) return
++        val nativeBottom = geometry and 0xffffffffL
++        val top = ceil(nativeBottom.toDouble() * height / nativeHeight).toInt()
++        if (top <= 0 || top >= height) return
++
++        // A full-panel PNG keeps its original placement; a strip-shaped PNG fills the strip.
++        val imageRatio = image.width.toDouble() / image.height
++        val panelRatio = width.toDouble() / height
++        val stripRatio = width.toDouble() / (height - top)
++        val fullPanel = abs(imageRatio / panelRatio - 1) <= abs(imageRatio / stripRatio - 1)
++        destination.set(0, if (fullPanel) 0 else top, width, height)
++        val saved = canvas.save()
++        canvas.clipRect(0, top, width, height)
++        canvas.drawBitmap(image, null, destination, paint)
++        canvas.restoreToCount(saved)
++    }
++}
+diff --git a/src/android/app/src/main/java/org/citra/citra_emu/display/SecondaryDisplay.kt b/src/android/app/src/main/java/org/citra/citra_emu/display/SecondaryDisplay.kt
+index bbcccb3..b505611 100644
+--- a/src/android/app/src/main/java/org/citra/citra_emu/display/SecondaryDisplay.kt
++++ b/src/android/app/src/main/java/org/citra/citra_emu/display/SecondaryDisplay.kt
+@@ -15,6 +15,7 @@ import android.view.MotionEvent
+ import android.view.SurfaceHolder
+ import android.view.SurfaceView
+ import android.view.WindowManager
++import android.widget.FrameLayout
+ import org.citra.citra_emu.NativeLibrary
+ import org.citra.citra_emu.features.settings.model.BooleanSetting
+ import org.citra.citra_emu.features.settings.model.CitraSettings
+@@ -251,7 +252,16 @@ class SecondaryDisplayPresentation(
+             true
+         }
+ 
+-        setContentView(surfaceView) // Set SurfaceView as content
++        // Keep the original full-size SurfaceView, framebuffer and touch mapping.
++        // The border is drawn by Android only in the unused area below the game.
++        if (parent.currentDisplayId != -1 && BottomScreenBorder.file(context).isFile) {
++            val root = FrameLayout(context)
++            root.addView(surfaceView, FrameLayout.LayoutParams(-1, -1))
++            root.addView(BottomScreenBorderView(context), FrameLayout.LayoutParams(-1, -1))
++            setContentView(root)
++        } else {
++            setContentView(surfaceView)
++        }
+     }
+ 
+     // Publicly accessible method to get the SurfaceHolder
+diff --git a/src/android/app/src/main/java/org/citra/citra_emu/features/settings/ui/SettingsActivity.kt b/src/android/app/src/main/java/org/citra/citra_emu/features/settings/ui/SettingsActivity.kt
+index 0d331fd..3145ade 100644
+--- a/src/android/app/src/main/java/org/citra/citra_emu/features/settings/ui/SettingsActivity.kt
++++ b/src/android/app/src/main/java/org/citra/citra_emu/features/settings/ui/SettingsActivity.kt
+@@ -12,6 +12,12 @@ import android.view.ViewGroup.MarginLayoutParams
+ import android.widget.Toast
+ import androidx.activity.OnBackPressedCallback
+ import androidx.activity.result.ActivityResultLauncher
++import androidx.activity.result.contract.ActivityResultContracts
++import androidx.lifecycle.lifecycleScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.withContext
++import org.citra.citra_emu.display.BottomScreenBorder
+ import androidx.activity.viewModels
+ import androidx.appcompat.app.AppCompatActivity
+ import androidx.core.view.ViewCompat
+@@ -40,6 +46,30 @@ class SettingsActivity :
+     val settingsViewModel: SettingsViewModel by viewModels()
+     private val presenter by lazy { SettingsActivityPresenter(this, settingsViewModel) }
+ 
++    private val bottomBorderPicker =
++        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
++            if (uri != null) {
++                lifecycleScope.launch {
++                    val success = withContext(Dispatchers.IO) {
++                        runCatching { BottomScreenBorder.importPng(applicationContext, uri) }.isSuccess
++                    }
++                    showToastMessage(
++                        getString(if (success) R.string.bottom_border_saved else R.string.bottom_border_error),
++                        true
++                    )
++                }
++            }
++        }
++
++    fun selectBottomScreenBorder() {
++        bottomBorderPicker.launch(arrayOf("image/png"))
++    }
++
++    fun clearBottomScreenBorder() {
++        BottomScreenBorder.remove(applicationContext)
++        showToastMessage(getString(R.string.bottom_border_removed), true)
++    }
++
+     // the activity will work with the fresh Settings() object created and stored in the viewmodel
+     override val editingSettings: CitraSettings get() = settingsViewModel.editingSettings
+ 
+diff --git a/src/android/app/src/main/java/org/citra/citra_emu/features/settings/ui/SettingsFragmentPresenter.kt b/src/android/app/src/main/java/org/citra/citra_emu/features/settings/ui/SettingsFragmentPresenter.kt
+index 871e801..174d451 100644
+--- a/src/android/app/src/main/java/org/citra/citra_emu/features/settings/ui/SettingsFragmentPresenter.kt
++++ b/src/android/app/src/main/java/org/citra/citra_emu/features/settings/ui/SettingsFragmentPresenter.kt
+@@ -1641,6 +1641,26 @@ class SettingsFragmentPresenter(
+                     editingSettings.get(BooleanSetting.ENABLE_SECONDARY_DISPLAY)
+                 )
+             )
++            if (!isPerApp) {
++                add(
++                    RunnableSetting(
++                        R.string.bottom_border_select,
++                        R.string.bottom_border_description,
++                        true,
++                        0,
++                        { settingsActivity.selectBottomScreenBorder() }
++                    )
++                )
++                add(
++                    RunnableSetting(
++                        R.string.bottom_border_clear,
++                        0,
++                        true,
++                        0,
++                        { settingsActivity.clearBottomScreenBorder() }
++                    )
++                )
++            }
+             add(
+                 SwitchSetting(
+                     editingSettings,
+diff --git a/src/android/app/src/main/jni/native.cpp b/src/android/app/src/main/jni/native.cpp
+index 1f11453..9a266eb 100644
+--- a/src/android/app/src/main/jni/native.cpp
++++ b/src/android/app/src/main/jni/native.cpp
+@@ -613,6 +613,18 @@ void Java_org_citra_citra_1emu_NativeLibrary_secondaryDisplayShown([[maybe_unuse
+     }
+ }
+ 
++// Read only the published layout. Never wait behind the rendering/presentation thread.
++jlong Java_org_citra_citra_1emu_NativeLibrary_secondaryBorderGeometry(JNIEnv*, jobject) {
++    std::unique_lock lock(surface_mutex, std::try_to_lock);
++    if (!lock.owns_lock()) {
++        return -1;
++    }
++    if (!s_secondary_display_shown || !s_secondary_surface || !secondary_window) {
++        return 0;
++    }
++    return static_cast<jlong>(secondary_window->GetSecondaryBorderGeometry());
++}
++
+ void Java_org_citra_citra_1emu_NativeLibrary_secondarySurfaceDestroyed(
+     JNIEnv* env, [[maybe_unused]] jobject obj) {
+     std::scoped_lock lock(surface_mutex);
+diff --git a/src/android/app/src/main/res/values/strings.xml b/src/android/app/src/main/res/values/strings.xml
+index 1760de9..b9ddb02 100644
+--- a/src/android/app/src/main/res/values/strings.xml
++++ b/src/android/app/src/main/res/values/strings.xml
+@@ -631,6 +631,12 @@
+     <string name="emulation_secondary_display_enable">Enable Secondary Display</string>
+     <string name="emulation_secondary_display_enable_description">If disabled, Azahar will let Android manage connected displays. If this is enabled and multiple displays are connected, you can select which one Azahar will use in the Emulation Quick Menu</string>
+     <string name="emulation_switch_secondary_layout">Secondary Display Layout</string>
++    <string name="bottom_border_select">Bottom Screen Border (PNG)</string>
++    <string name="bottom_border_description">Choose a PNG for the unused area below the bottom screen. Applies the next time a game starts.</string>
++    <string name="bottom_border_clear">Remove Bottom Screen Border</string>
++    <string name="bottom_border_saved">Border saved. Restart the game to apply it.</string>
++    <string name="bottom_border_removed">Border removed. Restart the game to apply the change.</string>
++    <string name="bottom_border_error">Could not import PNG. Maximum size: 32 MiB and 16 megapixels.</string>
+     <string name="emulation_secondary_display_management">Secondary Display</string>
+     <string name="emulation_select_secondary_display">Choose Display</string>
+     <string name="emulation_switch_secondary_layout_description">The layout used by a connected secondary screen, wired or wireless (Chromecast, Miracast)</string>
+diff --git a/src/core/frontend/emu_window.h b/src/core/frontend/emu_window.h
+index 5b8d09e..d46904f 100644
+--- a/src/core/frontend/emu_window.h
++++ b/src/core/frontend/emu_window.h
+@@ -248,6 +248,12 @@ public:
+         return framebuffer_layout;
+     }
+ 
++#ifdef ANDROID
++    u64 GetSecondaryBorderGeometry() const {
++        return secondary_border_geometry.load(std::memory_order_relaxed);
++    }
++#endif
++
+     /**
+      * Convenience method to update the current frame layout
+      * Read from the current settings to determine which layout to use.
+@@ -330,8 +336,23 @@ protected:
+      */
+     void NotifyFramebufferLayoutChanged(const Layout::FramebufferLayout& layout) {
+         framebuffer_layout = layout;
++#ifdef ANDROID
++        if (is_secondary) {
++            const bool valid = layout.bottom_screen_enabled && !layout.top_screen_enabled &&
++                               !layout.additional_screen_enabled && layout.is_rotated &&
++                               layout.render_3d_mode == Settings::StereoRenderOption::Off &&
++                               layout.bottom_screen.bottom > layout.bottom_screen.top &&
++                               layout.bottom_screen.bottom < layout.height;
++            secondary_border_geometry.store(
++                valid ? (static_cast<u64>(layout.height) << 32) | layout.bottom_screen.bottom : 0,
++                std::memory_order_relaxed);
++        }
++#endif
+     }
+ 
++#ifdef ANDROID
++    std::atomic<u64> secondary_border_geometry{0};
++#endif
+     bool is_secondary{};
+     bool strict_context_required{};
+     WindowSystemInfo window_info;
