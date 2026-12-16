@@ -1,0 +1,258 @@
+name: Azahar RF PNG border - automatic releases
+on:
+  schedule:
+    - cron: '23 */3 * * *'
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: 'Stable RF tag (blank = latest stable release)'
+        required: false
+        type: string
+concurrency:
+  group: azahar-rf-border-release
+  cancel-in-progress: false
+permissions:
+  contents: read
+env:
+  UPSTREAM: rfandango/azahar-rf
+  BORDER_REVISION: r1
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    outputs:
+      release_tag: ${{ steps.select.outputs.release_tag }}
+      upstream_tag: ${{ steps.select.outputs.upstream_tag }}
+      build_needed: ${{ steps.select.outputs.build_needed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Find newest stable RF release (exclude driver-only releases and RCs)
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$REQUESTED_TAG" ]]; then
+            [[ "$REQUESTED_TAG" =~ ^[0-9a-f]{9}$ ]]
+            gh api "repos/$UPSTREAM/releases/tags/$REQUESTED_TAG" > upstream-release.json
+          else
+            gh api "repos/$UPSTREAM/releases?per_page=100" > upstream-release.json
+          fi
+          python3 scripts/choose_release.py "$REQUESTED_TAG" < upstream-release.json > selected.json
+          tag=$(jq -er .tag selected.json)
+          release_tag="$tag-border-$BORDER_REVISION-vanilla"
+          echo "upstream_tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
+          # Enumerate own releases rather than treating an API/network error as 'not found'.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s 'add // []' > own-releases.json
+          existing=$(jq --arg t "$release_tag" '[.[] | select(.tag_name==$t and .draft==false)] | length' own-releases.json)
+          if [[ "$existing" != 0 ]]; then
+            jq -e --arg t "$release_tag" 'any(.[]; .tag_name==$t and (.assets | any(.name=="azahar-rf-border-arm64.apk")) and (.assets | any(.name=="build-info.json")))' own-releases.json >/dev/null
+            echo "build_needed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build_needed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check signing continuity before spending build time
+        if: steps.select.outputs.build_needed == 'true'
+        env:
+          AZAHAR_KEYSTORE_B64: ${{ secrets.AZAHAR_KEYSTORE_B64 }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          : "${AZAHAR_KEYSTORE_B64:?Missing persistent AZAHAR_KEYSTORE_B64 repository secret}"
+          umask 077
+          printf '%s' "$AZAHAR_KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/azahar-key.jks"
+          keytool -certreq -keystore "$RUNNER_TEMP/azahar-key.jks" -storepass android -alias androiddebugkey -keypass android -file "$RUNNER_TEMP/key-check.csr"
+          rm "$RUNNER_TEMP/key-check.csr"
+          keytool -exportcert -keystore "$RUNNER_TEMP/azahar-key.jks" -storepass android -alias androiddebugkey | sha256sum | cut -d' ' -f1 > expected-cert.txt
+          previous=$(jq -r '[.[] | select(.draft==false and (.tag_name | test("^[0-9a-f]{9}-border-r[0-9]+-vanilla$")))] | sort_by(.published_at) | last | .tag_name // empty' own-releases.json)
+          if [[ -n "$previous" ]]; then
+            gh release download "$previous" --repo "$GITHUB_REPOSITORY" --pattern build-info.json --output previous-build.json
+            test "$(jq -er .signing_cert_sha256 previous-build.json)" = "$(cat expected-cert.txt)" || { echo "::error::Signing key differs from the last border APK. Restore the original key."; exit 1; }
+            previous_date=$(jq -er .upstream_published_at previous-build.json)
+            selected_date=$(jq -er .published_at selected.json)
+            [[ "$selected_date" > "$previous_date" || "$selected_date" == "$previous_date" ]] || { echo "::error::Refusing to publish an older upstream version as an update."; exit 1; }
+          fi
+
+      - name: Checkout exact upstream tag and apply only the border patch
+        if: steps.select.outputs.build_needed == 'true'
+        run: |
+          set -euo pipefail
+          tag=$(jq -er .tag selected.json)
+          git init rf
+          git -C rf remote add origin "https://github.com/$UPSTREAM.git"
+          git -C rf fetch --depth=1 origin "refs/tags/$tag"
+          git -C rf checkout --detach FETCH_HEAD
+          commit=$(git -C rf rev-parse HEAD)
+          [[ "$commit" == "$tag"* ]]
+          echo "$commit" > upstream-commit.txt
+          # A conflict is a build failure, not a reason to force or partially apply a patch.
+          git -C rf apply --check "$GITHUB_WORKSPACE/border.patch"
+          git -C rf apply "$GITHUB_WORKSPACE/border.patch"
+          git -C rf add -N src/android/app/src/main/java/org/citra/citra_emu/display/BottomScreenBorder.kt
+          python3 scripts/configure_build.py rf "$GITHUB_REPOSITORY" >> "$GITHUB_ENV"
+          git -C rf diff --check
+          git -C rf diff --binary > complete-source-diff.patch
+
+      - name: Recover exact official shader and bundled driver inputs
+        if: steps.select.outputs.build_needed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(jq -er .tag selected.json)
+          asset=$(jq -er .asset selected.json)
+          gh release download "$tag" --repo "$UPSTREAM" --pattern "$asset" --output official.apk
+          printf '%s  official.apk\n' "$(jq -er .sha256 selected.json)" | sha256sum --check
+          python3 scripts/preserve_official_assets.py extract official.apk "$GITHUB_WORKSPACE/official-inputs"
+
+      - uses: actions/setup-java@v4
+        if: steps.select.outputs.build_needed == 'true'
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v4
+        if: steps.select.outputs.build_needed == 'true'
+
+      - name: Preflight actual upstream SDK and build dependencies
+        if: steps.select.outputs.build_needed == 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ninja-build glslc pkg-config ccache python3
+          : "${ANDROID_HOME:?Android SDK setup missing ANDROID_HOME}"
+          command -v sdkmanager
+          java -version
+          sdkmanager --version
+          missing=()
+          [[ -x "$ANDROID_HOME/platform-tools/adb" ]] || missing+=('platform-tools')
+          [[ -f "$ANDROID_HOME/platforms/$SDK_PLATFORM/android.jar" && -f "$ANDROID_HOME/platforms/$SDK_PLATFORM/core-for-system-modules.jar" ]] || missing+=("platforms;$SDK_PLATFORM")
+          [[ -x "$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++" ]] || missing+=("ndk;$NDK_VERSION")
+          [[ -x "$ANDROID_HOME/cmake/$CMAKE_VERSION/bin/cmake" && -x "$ANDROID_HOME/cmake/$CMAKE_VERSION/bin/ninja" ]] || missing+=("cmake;$CMAKE_VERSION")
+          [[ -x "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" && -x "$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2" && -f "$ANDROID_HOME/build-tools/$BUILD_TOOLS/core-lambda-stubs.jar" ]] || missing+=("build-tools;$BUILD_TOOLS")
+          if (( ${#missing[@]} )); then
+            sdkmanager --sdk_root="$ANDROID_HOME" --install "${missing[@]}"
+          fi
+          test -s "$ANDROID_HOME/platforms/$SDK_PLATFORM/android.jar"
+          test -s "$ANDROID_HOME/platforms/$SDK_PLATFORM/core-for-system-modules.jar"
+          test -x "$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++"
+          test -x "$ANDROID_HOME/cmake/$CMAKE_VERSION/bin/cmake"
+          test -x "$ANDROID_HOME/cmake/$CMAKE_VERSION/bin/ninja"
+          test -x "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner"
+          test -x "$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2"
+          test -s "$ANDROID_HOME/build-tools/$BUILD_TOOLS/core-lambda-stubs.jar"
+          glslc --version
+          curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 "https://dl.google.com/dl/android/maven2/com/android/tools/build/gradle/$AGP_VERSION/gradle-$AGP_VERSION.pom" -o "$RUNNER_TEMP/agp.pom"
+
+      - name: Fetch submodules
+        if: steps.select.outputs.build_needed == 'true'
+        run: git -C rf submodule update --init --recursive --jobs 4
+
+      - name: Build and verify Android release configuration, then compile
+        if: steps.select.outputs.build_needed == 'true'
+        working-directory: rf/src/android
+        env:
+          ANDROID_KEYSTORE_FILE: ${{ runner.temp }}/azahar-key.jks
+          ANDROID_KEYSTORE_PASS: android
+          ANDROID_KEY_ALIAS: androiddebugkey
+        run: |
+          set -euo pipefail
+          tag=$(jq -er .tag "$GITHUB_WORKSPACE/selected.json")
+          export GIT_TAG_NAME="$tag-border-$BORDER_REVISION"
+          export NDK_CCACHE="$(command -v ccache)"
+          printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
+          chmod +x gradlew
+          args=("-PshaderRuntime=$GITHUB_WORKSPACE/official-inputs/shader-runtime" "-PgpuDriver=$GITHUB_WORKSPACE/official-inputs/gpu-driver.zip" --console=plain --max-workers=2 --stacktrace)
+          ./gradlew "${args[@]}" :app:validateSigningVanillaRelease :app:injectShaderRuntime :app:injectGpuDriver 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          ./gradlew "${args[@]}" :app:assembleVanillaRelease 2>&1 | tee -a "$GITHUB_WORKSPACE/build.log"
+
+      - name: Verify APK identity, monotonic version, signature and official assets
+        if: steps.select.outputs.build_needed == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p publish
+          shopt -s nullglob
+          apks=(rf/src/android/app/build/outputs/apk/vanilla/release/*.apk)
+          [[ "${#apks[@]}" == 1 ]]
+          apk=publish/azahar-rf-border-arm64.apk
+          cp "${apks[0]}" "$apk"
+          tools="$ANDROID_HOME/build-tools/$BUILD_TOOLS"
+          "$tools/apksigner" verify --print-certs "$apk" | tee cert-output.txt
+          cert=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' cert-output.txt)
+          [[ "$cert" == "$(cat expected-cert.txt)" ]]
+          "$tools/aapt2" dump badging "$apk" > apk-badging.txt
+          line=$(grep '^package:' apk-badging.txt)
+          package=$(sed -n "s/.*name='\([^']*\)'.*/\1/p" <<< "$line")
+          code=$(sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" <<< "$line")
+          version=$(sed -n "s/.*versionName='\([^']*\)'.*/\1/p" <<< "$line")
+          [[ "$package" == io.github.rfandango.azahar ]]
+          [[ "$version" == "${{ steps.select.outputs.release_tag }}" ]]
+          [[ "$code" =~ ^[0-9]+$ ]]
+          if [[ -f previous-build.json ]]; then
+            previous_code=$(jq -er .version_code previous-build.json)
+            (( code > previous_code )) || { echo "::error::APK versionCode must increase"; exit 1; }
+          fi
+          python3 scripts/preserve_official_assets.py verify "$apk" official-inputs
+          sha256sum "$apk" | tee publish/apk.sha256
+          jq -n --arg upstream "$(jq -er .tag selected.json)" --arg commit "$(cat upstream-commit.txt)" --arg upstream_date "$(jq -er .published_at selected.json)" --arg package "$package" --arg version "$version" --argjson code "$code" --arg cert "$cert" --arg sha "$(sha256sum "$apk" | cut -d' ' -f1)" '{upstream_tag:$upstream,upstream_commit:$commit,upstream_published_at:$upstream_date,package:$package,version_name:$version,version_code:$code,signing_cert_sha256:$cert,apk_sha256:$sha}' > publish/build-info.json
+          cp complete-source-diff.patch publish/
+          cp "$GITHUB_WORKSPACE/.github/workflows/azahar-border-autobuild.yml" publish/
+          cp scripts/*.py publish/
+
+      - name: Remove signing material
+        if: always()
+        run: rm -f "$RUNNER_TEMP/azahar-key.jks" "$RUNNER_TEMP/key-check.csr"
+
+      - uses: actions/upload-artifact@v4
+        if: steps.select.outputs.build_needed == 'true'
+        with:
+          name: azahar-border-release
+          path: publish/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.select.outputs.build_needed == 'true'
+        with:
+          name: build-log
+          path: |
+            build.log
+            apk-badging.txt
+            cert-output.txt
+          if-no-files-found: ignore
+
+  publish:
+    needs: build
+    if: needs.build.outputs.build_needed == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: azahar-border-release
+          path: publish
+      - name: Publish a complete GitHub Release for Obtainium
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
+          UPSTREAM_TAG: ${{ needs.build.outputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          cd publish
+          sha256sum -c <(sed 's|publish/||' apk.sha256)
+          notes="Based on https://github.com/rfandango/azahar-rf/releases/tag/$UPSTREAM_TAG. Adds only the bottom-display PNG border and points the built-in updater at this repository. ARM64 APK. Corresponding source: upstream commit $(jq -r .upstream_commit build-info.json) plus complete-source-diff.patch and the included build scripts. APK certificate and version details: build-info.json."
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s 'add // []' > "$RUNNER_TEMP/releases.json"
+          existing=$(jq --arg t "$RELEASE_TAG" '[.[]|select(.tag_name==$t)]|first // empty' "$RUNNER_TEMP/releases.json")
+          if [[ -z "$existing" ]]; then
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --title "$RELEASE_TAG" --notes "$notes" --draft
+          else
+            # Only retry a previously interrupted draft; never overwrite a published APK.
+            jq -e '.draft == true' <<< "$existing" >/dev/null
+          fi
+          gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber ./*.apk ./*.json ./*.sha256 ./*.patch ./*.yml ./*.py
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
