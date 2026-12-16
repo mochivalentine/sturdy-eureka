@@ -15,7 +15,7 @@ permissions:
   contents: read
 env:
   UPSTREAM: rfandango/azahar-rf
-  BORDER_REVISION: r1
+  BORDER_REVISION: r2
 
 jobs:
   build:
