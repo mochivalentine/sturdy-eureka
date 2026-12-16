@@ -1,3 +1,15 @@
+diff --git a/CMakeModules/GenerateSettingKeys.cmake b/CMakeModules/GenerateSettingKeys.cmake
+index 0b7be5c..8a87301 100644
+--- a/CMakeModules/GenerateSettingKeys.cmake
++++ b/CMakeModules/GenerateSettingKeys.cmake
+@@ -298,6 +298,7 @@ if (ANDROID)
+         "screen_orientation"
+         "performance_overlay_position"
+         "enable_secondary_display"
++        "secondary_bottom_align_top"
+         "combo_button_buttons"
+         "swap_left_stick_dpad"
+         "button_a"
 diff --git a/src/android/app/src/main/java/org/citra/citra_emu/NativeLibrary.kt b/src/android/app/src/main/java/org/citra/citra_emu/NativeLibrary.kt
 index 299f71f..2661a55 100644
 --- a/src/android/app/src/main/java/org/citra/citra_emu/NativeLibrary.kt
@@ -186,6 +198,34 @@ index bbcccb3..b505611 100644
      }
  
      // Publicly accessible method to get the SurfaceHolder
+diff --git a/src/android/app/src/main/java/org/citra/citra_emu/features/settings/SettingKeys.kt b/src/android/app/src/main/java/org/citra/citra_emu/features/settings/SettingKeys.kt
+index 1618bd5..7e3e443 100644
+--- a/src/android/app/src/main/java/org/citra/citra_emu/features/settings/SettingKeys.kt
++++ b/src/android/app/src/main/java/org/citra/citra_emu/features/settings/SettingKeys.kt
+@@ -167,6 +167,7 @@ object SettingKeys {
+     external fun screen_orientation(): String
+     external fun performance_overlay_position(): String
+     external fun enable_secondary_display(): String
++    external fun secondary_bottom_align_top(): String
+     external fun combo_button_buttons(): String
+     external fun swap_left_stick_dpad(): String
+ 
+diff --git a/src/android/app/src/main/java/org/citra/citra_emu/features/settings/model/BooleanSetting.kt b/src/android/app/src/main/java/org/citra/citra_emu/features/settings/model/BooleanSetting.kt
+index d9a052d..ca7473f 100644
+--- a/src/android/app/src/main/java/org/citra/citra_emu/features/settings/model/BooleanSetting.kt
++++ b/src/android/app/src/main/java/org/citra/citra_emu/features/settings/model/BooleanSetting.kt
+@@ -174,6 +174,11 @@ enum class BooleanSetting(
+         true
+     ),
+     USE_INTEGER_SCALING(SettingKeys.use_integer_scaling(), CitraSettings.SECTION_RENDERER, false),
++    SECONDARY_BOTTOM_ALIGN_TOP(
++        SettingKeys.secondary_bottom_align_top(),
++        CitraSettings.SECTION_LAYOUT,
++        true
++    ),
+     ENABLE_SECONDARY_DISPLAY(
+         SettingKeys.enable_secondary_display(),
+         CitraSettings.SECTION_LAYOUT,
 diff --git a/src/android/app/src/main/java/org/citra/citra_emu/features/settings/ui/SettingsActivity.kt b/src/android/app/src/main/java/org/citra/citra_emu/features/settings/ui/SettingsActivity.kt
 index 0d331fd..3145ade 100644
 --- a/src/android/app/src/main/java/org/citra/citra_emu/features/settings/ui/SettingsActivity.kt
@@ -235,13 +275,24 @@ index 0d331fd..3145ade 100644
      override val editingSettings: CitraSettings get() = settingsViewModel.editingSettings
  
 diff --git a/src/android/app/src/main/java/org/citra/citra_emu/features/settings/ui/SettingsFragmentPresenter.kt b/src/android/app/src/main/java/org/citra/citra_emu/features/settings/ui/SettingsFragmentPresenter.kt
-index 871e801..174d451 100644
+index 871e801..012e566 100644
 --- a/src/android/app/src/main/java/org/citra/citra_emu/features/settings/ui/SettingsFragmentPresenter.kt
 +++ b/src/android/app/src/main/java/org/citra/citra_emu/features/settings/ui/SettingsFragmentPresenter.kt
-@@ -1641,6 +1641,26 @@ class SettingsFragmentPresenter(
+@@ -1641,6 +1641,37 @@ class SettingsFragmentPresenter(
                      editingSettings.get(BooleanSetting.ENABLE_SECONDARY_DISPLAY)
                  )
              )
++            add(
++                SwitchSetting(
++                    editingSettings,
++                    BooleanSetting.SECONDARY_BOTTOM_ALIGN_TOP,
++                    R.string.secondary_bottom_align_top,
++                    R.string.secondary_bottom_align_top_description,
++                    BooleanSetting.SECONDARY_BOTTOM_ALIGN_TOP.key,
++                    BooleanSetting.SECONDARY_BOTTOM_ALIGN_TOP.defaultValue,
++                    isEnabled = editingSettings.get(BooleanSetting.ENABLE_SECONDARY_DISPLAY)
++                )
++            )
 +            if (!isPerApp) {
 +                add(
 +                    RunnableSetting(
@@ -265,6 +316,33 @@ index 871e801..174d451 100644
              add(
                  SwitchSetting(
                      editingSettings,
+diff --git a/src/android/app/src/main/jni/config.cpp b/src/android/app/src/main/jni/config.cpp
+index dc00e25..d6f5d05 100644
+--- a/src/android/app/src/main/jni/config.cpp
++++ b/src/android/app/src/main/jni/config.cpp
+@@ -281,6 +281,7 @@ void Config::ReadValues() {
+     ReadSetting("Layout", Settings::values.upright_screen);
+     ReadSetting("Layout", Settings::values.portrait_layout_option);
+     ReadSetting("Layout", Settings::values.secondary_display_layout);
++    ReadSetting("Layout", Settings::values.secondary_bottom_align_top);
+     ReadSetting("Layout", Settings::values.custom_portrait_top_x);
+     ReadSetting("Layout", Settings::values.custom_portrait_top_y);
+     ReadSetting("Layout", Settings::values.custom_portrait_top_width);
+diff --git a/src/android/app/src/main/jni/default_ini.h b/src/android/app/src/main/jni/default_ini.h
+index b213465..af5a3c6 100644
+--- a/src/android/app/src/main/jni/default_ini.h
++++ b/src/android/app/src/main/jni/default_ini.h
+@@ -491,6 +491,10 @@ static const char* android_config_default_file_content = (BOOST_HANA_STRING(R"(
+ # 3 - Show both screens side by side
+ )") DECLARE_KEY(secondary_display_layout) BOOST_HANA_STRING(R"(
+ 
++# Place the bottom screen at the top edge when alone on the secondary display.
++# 0: Center, 1 (default): Top
++)") DECLARE_KEY(secondary_bottom_align_top) BOOST_HANA_STRING(R"(
++
+ # Screen placement settings when using Cardboard VR (render3d = 4)
+ # 30 - 100: Screen size as a percentage of the viewport. 85 (default)
+ )") DECLARE_KEY(cardboard_screen_size) BOOST_HANA_STRING(R"(
 diff --git a/src/android/app/src/main/jni/native.cpp b/src/android/app/src/main/jni/native.cpp
 index 1f11453..9a266eb 100644
 --- a/src/android/app/src/main/jni/native.cpp
@@ -289,13 +367,15 @@ index 1f11453..9a266eb 100644
      JNIEnv* env, [[maybe_unused]] jobject obj) {
      std::scoped_lock lock(surface_mutex);
 diff --git a/src/android/app/src/main/res/values/strings.xml b/src/android/app/src/main/res/values/strings.xml
-index 1760de9..b9ddb02 100644
+index 1760de9..fc424f7 100644
 --- a/src/android/app/src/main/res/values/strings.xml
 +++ b/src/android/app/src/main/res/values/strings.xml
-@@ -631,6 +631,12 @@
+@@ -631,6 +631,14 @@
      <string name="emulation_secondary_display_enable">Enable Secondary Display</string>
      <string name="emulation_secondary_display_enable_description">If disabled, Azahar will let Android manage connected displays. If this is enabled and multiple displays are connected, you can select which one Azahar will use in the Emulation Quick Menu</string>
      <string name="emulation_switch_secondary_layout">Secondary Display Layout</string>
++    <string name="secondary_bottom_align_top">Snap Bottom Screen to Top</string>
++    <string name="secondary_bottom_align_top_description">Move the 3DS touch screen to the top edge when it is shown alone on the second display. Turn off to center it.</string>
 +    <string name="bottom_border_select">Bottom Screen Border (PNG)</string>
 +    <string name="bottom_border_description">Choose a PNG for the unused area below the bottom screen. Applies the next time a game starts.</string>
 +    <string name="bottom_border_clear">Remove Bottom Screen Border</string>
@@ -305,6 +385,42 @@ index 1760de9..b9ddb02 100644
      <string name="emulation_secondary_display_management">Secondary Display</string>
      <string name="emulation_select_secondary_display">Choose Display</string>
      <string name="emulation_switch_secondary_layout_description">The layout used by a connected secondary screen, wired or wireless (Chromecast, Miracast)</string>
+diff --git a/src/common/settings.h b/src/common/settings.h
+index 3701215..079ddfa 100644
+--- a/src/common/settings.h
++++ b/src/common/settings.h
+@@ -640,6 +640,9 @@ struct Values {
+     SwitchableSetting<bool> upright_screen{false, Keys::upright_screen};
+     SwitchableSetting<SecondaryDisplayLayout> secondary_display_layout{
+         SecondaryDisplayLayout::OppositeScreenOnly, Keys::secondary_display_layout};
++#ifdef ANDROID
++    Setting<bool> secondary_bottom_align_top{true, Keys::secondary_bottom_align_top};
++#endif
+     SwitchableSetting<std::vector<LayoutOption>> layouts_to_cycle{
+         {LayoutOption::Default, LayoutOption::SingleScreen, LayoutOption::LargeScreen,
+          LayoutOption::SideScreen,
+diff --git a/src/core/frontend/emu_window.cpp b/src/core/frontend/emu_window.cpp
+index c36e2a5..a148baa 100644
+--- a/src/core/frontend/emu_window.cpp
++++ b/src/core/frontend/emu_window.cpp
+@@ -271,6 +271,17 @@ void EmuWindow::UpdateCurrentFramebufferLayout(u32 width, u32 height, bool is_po
+ #ifdef ANDROID
+     if (is_secondary) {
+         layout = Layout::AndroidSecondaryLayout(width, height);
++        // Move the shared drawing and touch rectangle before publishing the PNG bounds.
++        auto& bottom = layout.bottom_screen;
++        if (Settings::values.secondary_bottom_align_top.GetValue() &&
++            layout.bottom_screen_enabled && !layout.top_screen_enabled &&
++            !layout.additional_screen_enabled && layout.is_rotated &&
++            stereo_option == Settings::StereoRenderOption::Off &&
++            Settings::values.render_3d.GetValue() != Settings::StereoRenderOption::CardboardVR &&
++            bottom.bottom > bottom.top && bottom.bottom <= layout.height) {
++            bottom.bottom -= bottom.top;
++            bottom.top = 0;
++        }
+     }
+ #endif
+ 
 diff --git a/src/core/frontend/emu_window.h b/src/core/frontend/emu_window.h
 index 5b8d09e..d46904f 100644
 --- a/src/core/frontend/emu_window.h
