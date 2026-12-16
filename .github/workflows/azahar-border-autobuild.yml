@@ -179,26 +179,29 @@ jobs:
           mkdir -p publish
           shopt -s nullglob
           apks=(rf/src/android/app/build/outputs/apk/vanilla/release/*.apk)
-          [[ "${#apks[@]}" == 1 ]]
+          [[ "${#apks[@]}" == 1 ]] || { echo "::error::Expected exactly one release APK; found ${#apks[@]}"; exit 1; }
           apk=publish/azahar-rf-border-arm64.apk
           cp "${apks[0]}" "$apk"
           tools="$ANDROID_HOME/build-tools/$BUILD_TOOLS"
           "$tools/apksigner" verify --print-certs "$apk" | tee cert-output.txt
           cert=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' cert-output.txt)
-          [[ "$cert" == "$(cat expected-cert.txt)" ]]
+          [[ "$cert" == "$(cat expected-cert.txt)" ]] || { echo "::error::APK signing certificate does not match the configured key"; exit 1; }
           "$tools/aapt2" dump badging "$apk" > apk-badging.txt
           line=$(grep '^package:' apk-badging.txt)
-          package=$(sed -n "s/.*name='\([^']*\)'.*/\1/p" <<< "$line")
-          code=$(sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" <<< "$line")
-          version=$(sed -n "s/.*versionName='\([^']*\)'.*/\1/p" <<< "$line")
-          [[ "$package" == io.github.rfandango.azahar ]]
-          [[ "$version" == "${{ steps.select.outputs.release_tag }}" ]]
-          [[ "$code" =~ ^[0-9]+$ ]]
+          # Anchor the package name: compileSdkVersionCodename ends in "name".
+          package=$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" <<< "$line")
+          code=$(sed -n "s/.* versionCode='\([^']*\)'.*/\1/p" <<< "$line")
+          version=$(sed -n "s/.* versionName='\([^']*\)'.*/\1/p" <<< "$line")
+          printf 'APK package: %s\nAPK versionName: %s\nAPK versionCode: %s\n' "$package" "$version" "$code"
+          [[ "$package" == io.github.rfandango.azahar ]] || { echo "::error::Unexpected APK package: $package"; exit 1; }
+          [[ "$version" == "${{ steps.select.outputs.release_tag }}" ]] || { echo "::error::Unexpected APK versionName: $version (expected ${{ steps.select.outputs.release_tag }})"; exit 1; }
+          [[ "$code" =~ ^[0-9]+$ ]] || { echo "::error::Invalid APK versionCode: $code"; exit 1; }
+          echo "APK identity and signing checks passed"
           if [[ -f previous-build.json ]]; then
             previous_code=$(jq -er .version_code previous-build.json)
             (( code > previous_code )) || { echo "::error::APK versionCode must increase"; exit 1; }
           fi
-          python3 scripts/preserve_official_assets.py verify "$apk" official-inputs
+          python3 scripts/preserve_official_assets.py verify "$apk" official-inputs || { echo "::error::Official shader runtime / GPU driver verification failed"; exit 1; }
           sha256sum "$apk" | tee publish/apk.sha256
           jq -n --arg upstream "$(jq -er .tag selected.json)" --arg commit "$(cat upstream-commit.txt)" --arg upstream_date "$(jq -er .published_at selected.json)" --arg package "$package" --arg version "$version" --argjson code "$code" --arg cert "$cert" --arg sha "$(sha256sum "$apk" | cut -d' ' -f1)" '{upstream_tag:$upstream,upstream_commit:$commit,upstream_published_at:$upstream_date,package:$package,version_name:$version,version_code:$code,signing_cert_sha256:$cert,apk_sha256:$sha}' > publish/build-info.json
           cp complete-source-diff.patch publish/
@@ -215,6 +218,13 @@ jobs:
           name: azahar-border-release
           path: publish/
           if-no-files-found: error
+      - name: Preserve unverified APK if verification fails
+        if: failure() && steps.select.outputs.build_needed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: unverified-apk-for-diagnostics
+          path: rf/src/android/app/build/outputs/apk/vanilla/release/*.apk
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         if: always() && steps.select.outputs.build_needed == 'true'
         with:
