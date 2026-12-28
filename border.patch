@@ -462,3 +462,27 @@ index 5b8d09e..d46904f 100644
      bool is_secondary{};
      bool strict_context_required{};
      WindowSystemInfo window_info;
+diff --git a/src/android/app/src/main/java/org/citra/citra_emu/activities/EmulationActivity.kt b/src/android/app/src/main/java/org/citra/citra_emu/activities/EmulationActivity.kt
+index 6d79eb0..eeec9f7 100644
+--- a/src/android/app/src/main/java/org/citra/citra_emu/activities/EmulationActivity.kt
++++ b/src/android/app/src/main/java/org/citra/citra_emu/activities/EmulationActivity.kt
+@@ -17,7 +17,6 @@ import android.view.KeyEvent
+ import android.view.MotionEvent
+ import android.view.Window
+ import android.view.WindowManager
+-import android.widget.Toast
+ import androidx.activity.result.contract.ActivityResultContracts
+ import androidx.activity.viewModels
+ import androidx.appcompat.app.AppCompatActivity
+@@ -404,11 +403,6 @@ class EmulationActivity : AppCompatActivity() {
+             isRotationBlocked = false
+             applyOrientationSettings()
+         }
+-        Toast.makeText(
+-            applicationContext,
+-            getString(R.string.emulation_menu_help),
+-            Toast.LENGTH_LONG
+-        ).show()
+     }
+ 
+     fun displayMultiplayerDialog() {
